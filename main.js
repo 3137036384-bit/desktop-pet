@@ -1,5 +1,6 @@
 const { app, BrowserWindow, Menu, Tray, ipcMain, screen, nativeImage } = require("electron");
 const path = require("path");
+const fs = require("fs");
 
 // Ensure single instance
 const gotLock = app.requestSingleInstanceLock();
@@ -18,6 +19,47 @@ let isSleeping = false;
 let isDragging = false;
 let dragOffset = { x: 0, y: 0 };
 let dragPollTimer = null;
+
+// ---- character selection (紫夜 = first, 白鲸 = second) ----
+const CHARACTERS = [
+  { id: "ziye", label: "紫夜" },
+  { id: "baijing", label: "白鲸" },
+];
+let currentCharacter = "ziye";
+
+function settingsPath() {
+  return path.join(app.getPath("userData"), "settings.json");
+}
+
+function loadSettings() {
+  try {
+    const data = JSON.parse(fs.readFileSync(settingsPath(), "utf8"));
+    if (data && CHARACTERS.some((c) => c.id === data.character)) {
+      currentCharacter = data.character;
+    }
+  } catch (_) {
+    currentCharacter = "ziye";
+  }
+}
+
+function saveSettings() {
+  try {
+    fs.mkdirSync(path.dirname(settingsPath()), { recursive: true });
+    fs.writeFileSync(settingsPath(), JSON.stringify({ character: currentCharacter }), "utf8");
+  } catch (err) {
+    console.warn("保存设置失败:", err.message);
+  }
+}
+
+function setCharacter(id) {
+  if (!CHARACTERS.some((c) => c.id === id)) return;
+  currentCharacter = id;
+  saveSettings();
+  if (win && !win.isDestroyed()) {
+    win.webContents.send("pet:set-character", currentCharacter);
+  }
+  refreshTrayMenu();
+}
 
 function getWorkAreaForWindow() {
   if (win && !win.isDestroyed()) {
@@ -58,6 +100,15 @@ function buildContextMenu() {
         }
         refreshTrayMenu();
       },
+    },
+    {
+      label: "切换角色",
+      submenu: CHARACTERS.map((c) => ({
+        label: c.label,
+        type: "radio",
+        checked: currentCharacter === c.id,
+        click: () => setCharacter(c.id),
+      })),
     },
     {
       label: "回到屏幕底部",
@@ -143,6 +194,8 @@ function createWindow() {
 }
 
 // IPC handlers
+ipcMain.handle("pet:get-character", () => currentCharacter);
+
 ipcMain.handle("pet:get-bounds-and-workarea", () => {
   if (!win || win.isDestroyed()) return null;
   const bounds = win.getBounds();
@@ -205,6 +258,7 @@ ipcMain.on("pet:drag-end", () => {
 });
 
 app.whenReady().then(() => {
+  loadSettings();
   createWindow();
   // Smoke-test exit hook when PET_SMOKE_TEST=1
   if (process.env.PET_SMOKE_TEST === "1") {

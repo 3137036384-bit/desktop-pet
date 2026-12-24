@@ -47,12 +47,12 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0
-          name: 桌面宠物 v1.0
+          tag_name: v1.1
+          name: 桌面宠物 v1.1
           body: |
-            ## 桌面宠物 v1.0
+            ## 桌面宠物 v1.1
 
-            Q版桌面宠物 Windows 版本。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
+            Q版桌面宠物 Windows 版本。本版新增第二位角色「白鲸」，可在右键菜单中切换角色。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
 
             ### 使用步骤
             1. 下载 DesktopPet-Windows.zip
@@ -66,6 +66,7 @@ jobs:
             - 左键单击互动
             - 按住左键拖拽
             - 约 1 分钟无互动会打瞌睡
+            - 右键菜单「切换角色」：可选择「紫夜」或「白鲸」，下次打开会记住上次选择
           files: DesktopPet-Windows.zip
           make_latest: true
           overwrite_files: true

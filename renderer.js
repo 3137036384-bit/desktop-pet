@@ -2,21 +2,33 @@
   const canvas = document.getElementById("pet-canvas");
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
 
-  const FRAME_COUNTS = {
-    idle: 6,
-    walk: 4,
-    sleep: 4,
-    click: 4,
-    drag: 4,
+  // Per-character animation sets. 紫夜 keeps the original frames; 白鲸 has smoother sets.
+  const CHARACTERS = {
+    ziye: {
+      dir: "assets/frames",
+      counts: { idle: 6, walk: 4, sleep: 4, click: 4, drag: 4 },
+      ms: { idle: 260, walk: 165, sleep: 360, click: 145, drag: 165 },
+    },
+    baijing: {
+      dir: "assets/frames2",
+      counts: { idle: 8, walk: 6, sleep: 4, click: 5, drag: 4 },
+      ms: { idle: 210, walk: 115, sleep: 360, click: 150, drag: 165 },
+    },
   };
+  let character = "ziye";
+  let FRAME_COUNTS = CHARACTERS[character].counts;
+  let FRAME_MS = CHARACTERS[character].ms;
 
-  const FRAME_MS = {
-    idle: 260,
-    walk: 165,
-    sleep: 360,
-    click: 145,
-    drag: 165,
-  };
+  function applyCharacter(id) {
+    if (!CHARACTERS[id]) id = "ziye";
+    character = id;
+    FRAME_COUNTS = CHARACTERS[id].counts;
+    FRAME_MS = CHARACTERS[id].ms;
+    frameIndex = 0;
+    lastFrameTime = performance.now();
+    drawCurrentFrame();
+    console.log("CHARACTER_ACTIVE:" + id);
+  }
 
   const SLEEP_AFTER_MS = 60 * 1000; // ~1 minute without interaction
 
@@ -49,20 +61,23 @@
 
   function loadAllSprites() {
     const promises = [];
-    for (const [key, count] of Object.entries(FRAME_COUNTS)) {
-      sprites[key] = new Array(count);
-      for (let i = 0; i < count; i++) {
-        promises.push(
-          new Promise((resolve, reject) => {
-            const img = new Image();
-            img.onload = () => {
-              sprites[key][i] = img;
-              resolve();
-            };
-            img.onerror = reject;
-            img.src = `assets/frames/${key}_${i}.png`;
-          })
-        );
+    for (const [cid, cfg] of Object.entries(CHARACTERS)) {
+      sprites[cid] = {};
+      for (const [key, count] of Object.entries(cfg.counts)) {
+        sprites[cid][key] = new Array(count);
+        for (let i = 0; i < count; i++) {
+          promises.push(
+            new Promise((resolve, reject) => {
+              const img = new Image();
+              img.onload = () => {
+                sprites[cid][key][i] = img;
+                resolve();
+              };
+              img.onerror = () => reject(new Error("load failed: " + cfg.dir + "/" + key + "_" + i));
+              img.src = cfg.dir + "/" + key + "_" + i + ".png";
+            })
+          );
+        }
       }
     }
     return Promise.all(promises);
@@ -107,7 +122,8 @@
   function drawCurrentFrame() {
     if (!loaded) return;
     const animKey = state === "fall" ? "drag" : state;
-    const seq = sprites[animKey] || sprites.idle;
+    const set = sprites[character] || sprites.ziye;
+    const seq = set[animKey] || set.idle;
     const img = seq[frameIndex % seq.length];
     if (!img) return;
 
@@ -196,6 +212,8 @@
   });
 
   // Main process events
+  window.petAPI.onSetCharacter((id) => applyCharacter(id));
+
   window.petAPI.onSetSleep((shouldSleep) => {
     if (shouldSleep) {
       setState("sleep");
@@ -293,8 +311,10 @@
   }
 
   async function init() {
+    const saved = await window.petAPI.getCharacter();
     await loadAllSprites();
     loaded = true;
+    applyCharacter(saved);
     const info = await window.petAPI.getBoundsAndWorkArea();
     if (info) {
       posX = info.bounds.x;
@@ -303,7 +323,7 @@
       floorY = info.floorY;
     }
     drawCurrentFrame();
-    console.log("RENDERER_SPRITES_LOADED:" + Object.values(FRAME_COUNTS).reduce((a, b) => a + b, 0));
+    console.log("RENDERER_SPRITES_LOADED:" + Object.entries(sprites).map(([c, set]) => c + "=" + Object.values(set).reduce((a, b) => a + b.length, 0)).join(","));
     prevTick = performance.now();
     requestAnimationFrame(tick);
   }

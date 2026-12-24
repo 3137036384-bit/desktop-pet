@@ -1,6 +1,8 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("petAPI", {
+  getCharacter: () => ipcRenderer.invoke("pet:get-character"),
+  onSetCharacter: (cb) => ipcRenderer.on("pet:set-character", (_e, id) => cb(id)),
   getBoundsAndWorkArea: () => ipcRenderer.invoke("pet:get-bounds-and-workarea"),
   move: (x, y) => ipcRenderer.send("pet:move", x, y),
   setIgnoreMouse: (ignore) => ipcRenderer.send("pet:set-ignore-mouse", ignore),
