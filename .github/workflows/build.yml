@@ -1,0 +1,74 @@
+name: Build Windows Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Package Windows app
+        run: npx --yes @electron/packager@18 . DesktopPet --platform=win32 --arch=x64 --no-asar --icon=icon.ico --out=out --overwrite --ignore="^/out" --ignore="^/.github" --electron-version=33.4.11
+
+      - name: Keep only zh-CN and en-US locales
+        shell: pwsh
+        run: |
+          $locales = Join-Path "out/DesktopPet-win32-x64" "locales"
+          Get-ChildItem -Path $locales -Filter "*.pak" | Where-Object {
+            $_.Name -ne "zh-CN.pak" -and $_.Name -ne "en-US.pak"
+          } | Remove-Item -Force
+
+      - name: Copy usage instructions
+        shell: pwsh
+        run: Copy-Item -Path "使用说明.txt" -Destination "out/DesktopPet-win32-x64/使用说明.txt" -Force
+
+      - name: Rename packaged folder
+        shell: pwsh
+        run: Rename-Item -Path "out/DesktopPet-win32-x64" -NewName "DesktopPet"
+
+      - name: Create zip archive
+        shell: pwsh
+        run: Compress-Archive -Path "out/DesktopPet" -DestinationPath "DesktopPet-Windows.zip" -Force
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0
+          name: 桌面宠物 v1.0
+          body: |
+            ## 桌面宠物 v1.0
+
+            Q版桌面宠物 Windows 版本。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
+
+            ### 使用步骤
+            1. 下载 DesktopPet-Windows.zip
+            2. 解压到普通文件夹（不要直接在压缩包预览窗口里运行）
+            3. 双击 DesktopPet\DesktopPet.exe
+            4. 若出现 Windows SmartScreen 提示，点击「更多信息」，再点击「仍要运行」
+            5. 退出：在桌宠或系统托盘图标上点右键，选择「退出桌面宠物」
+
+            ### 互动玩法
+            - 待机眨眼、自动散步
+            - 左键单击互动
+            - 按住左键拖拽
+            - 约 1 分钟无互动会打瞌睡
+          files: DesktopPet-Windows.zip
+          make_latest: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

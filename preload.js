@@ -1,0 +1,14 @@
+const { contextBridge, ipcRenderer } = require("electron");
+
+contextBridge.exposeInMainWorld("petAPI", {
+  getBoundsAndWorkArea: () => ipcRenderer.invoke("pet:get-bounds-and-workarea"),
+  move: (x, y) => ipcRenderer.send("pet:move", x, y),
+  setIgnoreMouse: (ignore) => ipcRenderer.send("pet:set-ignore-mouse", ignore),
+  dragStart: () => ipcRenderer.send("pet:drag-start"),
+  dragEnd: () => ipcRenderer.send("pet:drag-end"),
+  showMenu: () => ipcRenderer.send("pet:show-menu"),
+  notifySleepState: (sleeping) => ipcRenderer.send("pet:sleep-state-changed", sleeping),
+  onSetSleep: (cb) => ipcRenderer.on("pet:set-sleep", (_e, val) => cb(val)),
+  onDropped: (cb) => ipcRenderer.on("pet:dropped", (_e, info) => cb(info)),
+  onResetFloor: (cb) => ipcRenderer.on("pet:reset-floor", () => cb()),
+});
