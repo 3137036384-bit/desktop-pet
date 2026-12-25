@@ -7,6 +7,8 @@
 
   // Window layout: window 340x376, pet canvas 216x216 at bottom centre (left offset 62).
   const WIN_W = 340;
+  const WIN_H = 376;
+  const FOOT_PAD = 8;
   const PET = 216;
   const SIDE = (WIN_W - PET) / 2;
 
@@ -63,6 +65,10 @@
       noon: ["中午了，记得吃午饭。", "午安，休息一下再继续吧。"],
       evening: ["晚上好。今天辛苦了。", "晚上了，吃过饭了吗？"],
       night: ["夜深了，早点睡吧，明天还有事要做。", "已经很晚了，该休息了。"],
+      petting: ["唔……别突然摸头呀。", "……手挺暖和的。仅此一次哦。", "头发要被你揉乱了……", "嗯……好吧，让你摸一会儿。"],
+      pout: ["干嘛戳我脸……", "唔，再戳我可要生气了。", "脸被你戳扁了啦。", "真是的，别总欺负我。"],
+      dance: ["难得开心，跳一小段给你看吧♪", "跟着节奏动一动，心情会变好哦♪", "看好了，只跳这一次♪"],
+      perch: ["这个窗口的视野不错。", "我就坐在这里陪你吧。", "在窗口边吹吹风，挺舒服的。"],
     },
     baijing: {
       click: [
@@ -98,6 +104,10 @@
       noon: ["中午好～记得吃午饭、休息一下哦。", "午安～眯一会儿再继续吧。"],
       evening: ["晚上好～今天辛苦啦。", "傍晚好～忙了一天，放松一下吧。"],
       night: ["夜深啦～早点睡觉，明天才有精神哦。", "已经很晚了呢，快去休息吧～"],
+      petting: ["呀……摸头好舒服呀～", "嘿嘿，被摸头会害羞的啦……", "唔～还想再多摸一会儿～", "感觉整个人都被治愈了呢～"],
+      pout: ["唔唔～不要戳我的脸颊啦！", "鼓起腮帮子抗议！", "好软对吧……才不给你戳呢～", "哼，再戳我就不理你咯～"],
+      dance: ["转个圈圈～一起开心一下吧♪", "啦啦啦～跳支小舞给你打气♪", "休息一下，看我跳舞吧♪"],
+      perch: ["爬到窗口上面啦～", "坐在窗口边晃晃脚丫，好惬意呀～", "我在这里看着你学习哦～"],
     },
   };
 
@@ -200,6 +210,21 @@
   let smoothVx = 0;
   let smoothVy = 0;
   let lastRenderTime = 0;
+  let windowPerch = true;
+  let desktopWindows = []; // [{id, x, y, width, height}]
+  let perchedWinId = null;
+  let perchedWin = null;
+  let nextPerchTryAt = performance.now() + 35000 + Math.random() * 40000;
+
+  // Head petting tracker
+  let headHoverStart = 0;
+  let headRubDist = 0;
+  let lastHeadX = null;
+  let lastPetLineAt = 0;
+
+  // Double-click debounce
+  let clickDebounceTimer = null;
+  let pendingClickZone = "body";
 
   // Pet state machine
   let state = "idle"; // idle | walk | sleep | click | drag | fall
@@ -266,24 +291,94 @@
     }
   }
 
+  function windowLedgeY(w) {
+    // Window top edge -> pet window Y so feet sit right on w.y
+    return w.y - WIN_H + FOOT_PAD;
+  }
+
+  function findSurfaceUnder(x, y, maxSnapDist) {
+    if (!windowPerch || !desktopWindows.length) return null;
+    const petCenterX = x + WIN_W * 0.5;
+    let best = null;
+    let bestDist = maxSnapDist;
+    for (const w of desktopWindows) {
+      if (w.width < 180 || w.y < 140) continue;
+      if (petCenterX >= w.x + 28 && petCenterX <= w.x + w.width - 28) {
+        const ly = windowLedgeY(w);
+        const dist = Math.abs(y - ly);
+        if (dist <= bestDist) {
+          bestDist = dist;
+          best = w;
+        }
+      }
+    }
+    return best;
+  }
+
+  function clearPerch() {
+    perchedWinId = null;
+    perchedWin = null;
+  }
+
+  function activeFloorY() {
+    return perchedWin ? windowLedgeY(perchedWin) : floorY;
+  }
+
+  function activeMinX() {
+    return perchedWin ? Math.max(minWinX(), perchedWin.x + 24 - WIN_W * 0.5) : minWinX();
+  }
+
+  function activeMaxX() {
+    return perchedWin ? Math.min(maxWinX(), perchedWin.x + perchedWin.width - 24 - WIN_W * 0.5) : maxWinX();
+  }
+
   function pickNextIdleOrWalk() {
     const now = performance.now();
     if (now - lastInteractionTime >= SLEEP_AFTER_MS) {
       setState("sleep");
       return;
     }
-    if (Math.random() < 0.55) {
-      // Walk
-      if (posX <= minWinX() + 24) {
-        facing = 1;
-      } else if (posX >= maxWinX() - 24) {
-        facing = -1;
+    // When perched on a window: mix walking along edge, sitting with dangling legs, or hopping down
+    if (perchedWin) {
+      const roll = Math.random();
+      if (roll < 0.48) {
+        setState("sit", 5000 + Math.random() * 6000);
+      } else if (roll < 0.88) {
+        const lo = activeMinX(), hi = activeMaxX();
+        facing = posX <= lo + 20 ? 1 : (posX >= hi - 20 ? -1 : (Math.random() < 0.5 ? 1 : -1));
+        setState("walk", 2400 + Math.random() * 3400);
       } else {
-        facing = Math.random() < 0.5 ? 1 : -1;
+        clearPerch();
+        fallVy = 0;
+        setState("fall");
       }
+      return;
+    }
+
+    // Occasionally hop onto a visible window top edge when 爬窗口 is enabled
+    if (windowPerch && desktopWindows.length > 0 && now >= nextPerchTryAt) {
+      nextPerchTryAt = now + 50000 + Math.random() * 45000;
+      const cands = desktopWindows.filter((w) => w.width >= 220 && w.y >= 150 && w.y < workArea.y + workArea.height - 90);
+      if (cands.length > 0) {
+        const w = cands[Math.floor(Math.random() * cands.length)];
+        perchedWinId = w.id;
+        perchedWin = w;
+        posX = Math.max(activeMinX(), Math.min(activeMaxX(), w.x + w.width * (0.25 + Math.random() * 0.5) - WIN_W * 0.5));
+        posY = windowLedgeY(w);
+        window.petAPI.move(posX, posY);
+        rig.triggerLandSquish();
+        setState("sit", 6000 + Math.random() * 5000);
+        say(pick(lines().perch));
+        return;
+      }
+    }
+
+    if (Math.random() < 0.55) {
+      if (posX <= minWinX() + 24) facing = 1;
+      else if (posX >= maxWinX() - 24) facing = -1;
+      else facing = Math.random() < 0.5 ? 1 : -1;
       setState("walk", 3200 + Math.random() * 4800);
     } else {
-      // Idle
       setState("idle", 3000 + Math.random() * 4500);
     }
   }
@@ -305,7 +400,7 @@
     if (!loaded) return;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    if (animMode === "rig" && rig.loaded && state !== "sleep") {
+    if (animMode === "rig" && rig.loaded) {
       rig.render(ctx, canvas.width, canvas.height, character, {
         state,
         facing,
@@ -355,12 +450,50 @@
   }
 
   // Hit-testing so transparent areas pass clicks through to desktop
+  function canvasCoordsFromClient(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((clientX - rect.left) / rect.width) * canvas.width,
+      y: ((clientY - rect.top) / rect.height) * canvas.height,
+    };
+  }
+
   window.addEventListener("mousemove", (e) => {
     if (isDragging || pointerDown) return;
     const shouldIgnore = !isInteractiveAt(e.clientX, e.clientY);
     if (shouldIgnore !== ignoringMouse) {
       ignoringMouse = shouldIgnore;
       window.petAPI.setIgnoreMouse(shouldIgnore);
+    }
+    // Head petting (摸头): rubbing back & forth or hovering ~0.6s over head zone
+    if (animMode === "rig" && !shouldIgnore && state !== "sleep" && state !== "drag" && state !== "fall" && state !== "dance") {
+      const pt = canvasCoordsFromClient(e.clientX, e.clientY);
+      const zone = rig.hitZone(character, pt.x, pt.y, canvas.width, canvas.height, state === "walk" && facing === -1);
+      const now = performance.now();
+      if (zone === "head" && isPetOpaqueAt(e.clientX, e.clientY)) {
+        if (!headHoverStart) headHoverStart = now;
+        if (lastHeadX !== null) headRubDist += Math.abs(e.clientX - lastHeadX);
+        const dir = lastHeadX !== null && e.clientX !== lastHeadX ? Math.sign(e.clientX - lastHeadX) : 1;
+        lastHeadX = e.clientX;
+        if (headRubDist >= 38 || now - headHoverStart >= 600) {
+          lastInteractionTime = now;
+          rig.triggerPetPulse(dir);
+          if (state !== "petting") {
+            setState("petting", 1600);
+          } else {
+            stateEndTime = now + 1300;
+          }
+          if (now - lastPetLineAt > 4200) {
+            lastPetLineAt = now;
+            say(pick(lines().petting));
+          }
+          headRubDist = 0;
+        }
+      } else {
+        headHoverStart = 0;
+        headRubDist = 0;
+        lastHeadX = null;
+      }
     }
   });
 
@@ -387,6 +520,7 @@
     if (dist > 6) {
       isDragging = true;
       canvas.classList.add("dragging");
+      clearPerch();
       setState("drag");
       window.petAPI.dragStart();
     }
@@ -403,11 +537,43 @@
       canvas.classList.remove("dragging");
       window.petAPI.dragEnd();
     } else {
-      // Short click reaction!
+      // Debounced single-click (cheek poke / body click / wake) vs double-click (dance!)
       const wasSleeping = state === "sleep";
-      setState("click", 1500);
-      rig.triggerHappyBurst();
-      say(wasSleeping ? pick(lines().wake) : pick(lines().click));
+      if (wasSleeping) {
+        if (clickDebounceTimer) { clearTimeout(clickDebounceTimer); clickDebounceTimer = null; }
+        rig.triggerWakeStretch();
+        setState("click", 1500);
+        say(pick(lines().wake));
+        return;
+      }
+      const pt = canvasCoordsFromClient(downClientX, downClientY);
+      const zone = animMode === "rig"
+        ? rig.hitZone(character, pt.x, pt.y, canvas.width, canvas.height, state === "walk" && facing === -1)
+        : "body";
+
+      if (clickDebounceTimer) {
+        clearTimeout(clickDebounceTimer);
+        clickDebounceTimer = null;
+        // Double-click -> Dance!
+        setState("dance", 3600);
+        rig.triggerDanceStart();
+        say(pick(lines().dance));
+      } else {
+        pendingClickZone = zone;
+        clickDebounceTimer = setTimeout(() => {
+          clickDebounceTimer = null;
+          if (pendingClickZone === "cheek_l" || pendingClickZone === "cheek_r") {
+            const side = pendingClickZone === "cheek_l" ? -1 : 1;
+            setState("pout", 2200);
+            rig.triggerCheekPoke(side);
+            say(pick(lines().pout));
+          } else {
+            setState("click", 1500);
+            rig.triggerHappyBurst();
+            say(pick(lines().click));
+          }
+        }, 230);
+      }
     }
   }
 
@@ -433,6 +599,36 @@
     animMode = m === "classic" ? "classic" : "rig";
     console.log("ANIM_MODE:" + animMode);
   });
+  window.petAPI.onSetWindowPerch((v) => {
+    windowPerch = Boolean(v);
+    if (!windowPerch && perchedWin) {
+      clearPerch();
+      fallVy = 0;
+      setState("fall");
+    }
+  });
+  window.petAPI.onWindowsUpdate((list) => {
+    desktopWindows = Array.isArray(list) ? list : [];
+    if (perchedWinId) {
+      const updated = desktopWindows.find((w) => w.id === perchedWinId);
+      if (!updated || updated.y < 100 || updated.width < 180) {
+        // Perched window closed/minimized -> fall with gravity!
+        clearPerch();
+        if (state !== "drag") {
+          fallVy = 0;
+          setState("fall");
+        }
+      } else {
+        perchedWin = updated;
+        if (state !== "drag" && state !== "fall") {
+          posY = windowLedgeY(updated);
+          posX = Math.max(activeMinX(), Math.min(activeMaxX(), posX));
+          window.petAPI.move(posX, posY);
+        }
+      }
+    }
+  });
+
   window.petAPI.onCursor((info) => {
     if (!info) return;
     cursorScreen = { x: info.x, y: info.y };
@@ -450,7 +646,7 @@
       const wasSleeping = state === "sleep";
       lastInteractionTime = performance.now();
       setState("click", 1000);
-      if (wasSleeping) say(pick(lines().wake));
+      if (wasSleeping) { rig.triggerWakeStretch(); say(pick(lines().wake)); }
     }
   });
 
@@ -483,17 +679,31 @@
     posY = info.bounds.y;
     workArea = info.workArea;
     floorY = info.floorY;
-    if (posY < floorY - 4) {
+    const landed = findSurfaceUnder(posX, posY, 44);
+    if (landed) {
+      perchedWinId = landed.id;
+      perchedWin = landed;
+      posY = windowLedgeY(landed);
+      posX = Math.max(activeMinX(), Math.min(activeMaxX(), posX));
+      window.petAPI.move(posX, posY);
+      rig.triggerLandSquish();
+      setState("sit", 5500);
+      say(pick(lines().perch));
+    } else if (posY < floorY - 4) {
+      clearPerch();
       fallVy = 0;
       setState("fall");
     } else {
+      clearPerch();
       posY = floorY;
       window.petAPI.move(posX, posY);
+      rig.triggerLandSquish();
       setState("idle", 2500);
     }
   });
 
   window.petAPI.onResetFloor(async () => {
+    clearPerch();
     const info = await window.petAPI.getBoundsAndWorkArea();
     if (info) {
       posX = info.bounds.x;
@@ -524,33 +734,47 @@
 
       if (state === "walk") {
         posX += facing * WALK_SPEED * dt;
-        const minX = minWinX();
-        const maxX = maxWinX();
-        if (posX <= minX) {
-          posX = minX;
-          facing = 1;
-        } else if (posX >= maxX) {
-          posX = maxX;
-          facing = -1;
-        }
-        window.petAPI.move(posX, floorY);
-        if (now >= stateEndTime) {
-          pickNextIdleOrWalk();
-        }
-      } else if (state === "idle") {
+        const minX = activeMinX();
+        const maxX = activeMaxX();
+        if (posX <= minX) { posX = minX; facing = 1; }
+        else if (posX >= maxX) { posX = maxX; facing = -1; }
+        posY = activeFloorY();
+        window.petAPI.move(posX, posY);
+        if (now >= stateEndTime) pickNextIdleOrWalk();
+      } else if (state === "idle" || state === "sit") {
         if (now - lastInteractionTime >= SLEEP_AFTER_MS) {
           setState("sleep");
         } else if (now >= stateEndTime) {
           pickNextIdleOrWalk();
         }
-      } else if (state === "click") {
-        if (now >= stateEndTime) {
-          pickNextIdleOrWalk();
-        }
+      } else if (state === "click" || state === "petting" || state === "pout" || state === "dance") {
+        if (now >= stateEndTime) pickNextIdleOrWalk();
       } else if (state === "fall") {
+        const oldY = posY;
         fallVy += GRAVITY * dt;
         posY += fallVy * dt;
-        if (posY >= floorY) {
+        // Check if falling across a visible window's top edge
+        let hitWin = null;
+        if (windowPerch && desktopWindows.length) {
+          const petCenterX = posX + WIN_W * 0.5;
+          for (const w of desktopWindows) {
+            if (w.width < 180 || w.y < 140) continue;
+            if (petCenterX >= w.x + 28 && petCenterX <= w.x + w.width - 28) {
+              const ly = windowLedgeY(w);
+              if (oldY <= ly + 6 && posY >= ly) { hitWin = w; break; }
+            }
+          }
+        }
+        if (hitWin) {
+          perchedWinId = hitWin.id;
+          perchedWin = hitWin;
+          posY = windowLedgeY(hitWin);
+          fallVy = 0;
+          window.petAPI.move(posX, posY);
+          rig.triggerLandSquish();
+          setState("sit", 5500);
+        } else if (posY >= floorY) {
+          clearPerch();
           posY = floorY;
           fallVy = 0;
           window.petAPI.move(posX, posY);
@@ -600,11 +824,13 @@
   }
 
   async function init() {
-    const [saved, savedMode] = await Promise.all([
+    const [saved, savedMode, savedPerch] = await Promise.all([
       window.petAPI.getCharacter(),
       window.petAPI.getAnimMode(),
+      window.petAPI.getWindowPerch(),
     ]);
     animMode = savedMode === "classic" ? "classic" : "rig";
+    windowPerch = savedPerch !== false;
     await Promise.all([loadAllSprites(), rig.loadAll()]);
     console.log("RIG_LOADED:ziye+baijing,mode=" + animMode);
     loaded = true;
@@ -626,5 +852,6 @@
     }, 1500);
   }
 
+  window.__petDebug = { setState, rig, triggerCheekPoke: (s) => { setState("pout", 2200); rig.triggerCheekPoke(s); say(pick(lines().pout)); }, triggerPet: () => { setState("petting", 1800); rig.triggerPetPulse(1); say(pick(lines().petting)); }, triggerDance: () => { setState("dance", 3600); rig.triggerDanceStart(); say(pick(lines().dance)); }, triggerWake: () => { rig.triggerWakeStretch(); setState("click", 1400); say(pick(lines().wake)); }, getState: () => ({ state, perchedWinId, posX, posY, windowPerch }) };
   init().catch((err) => console.error("Pet init failed:", err));
 })();

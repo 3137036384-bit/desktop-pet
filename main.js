@@ -1,6 +1,7 @@
 const { app, BrowserWindow, Menu, Tray, ipcMain, screen, nativeImage } = require("electron");
 const path = require("path");
 const fs = require("fs");
+const { WindowTracker } = require("./win-windows");
 
 // Ensure single instance
 const gotLock = app.requestSingleInstanceLock();
@@ -40,6 +41,7 @@ const WATER_CHOICES = [30, 45, 60, 90, 120];
 const DEFAULTS = {
   character: "ziye",
   animMode: "rig", // "rig" (高级分层动画) | "classic" (经典帧动画)
+  windowPerch: true, // 爬窗口
   hourlyChime: true,
   waterReminder: true,
   waterIntervalMin: 60,
@@ -75,7 +77,7 @@ function loadSettings() {
     if (data && typeof data === "object") {
       if (CHARACTERS.some((c) => c.id === data.character)) settings.character = data.character;
       if (data.animMode === "rig" || data.animMode === "classic") settings.animMode = data.animMode;
-      for (const k of ["hourlyChime", "waterReminder", "studyReminder", "randomTalk", "quietHours"]) {
+      for (const k of ["hourlyChime", "waterReminder", "studyReminder", "randomTalk", "quietHours", "windowPerch"]) {
         if (typeof data[k] === "boolean") settings[k] = data[k];
       }
       if (WATER_CHOICES.includes(Number(data.waterIntervalMin))) settings.waterIntervalMin = Number(data.waterIntervalMin);
@@ -120,6 +122,7 @@ function updateSetting(key, value) {
   settings[key] = value;
   saveSettings();
   if (key === "waterReminder" || key === "waterIntervalMin") scheduleWater();
+  if (key === "windowPerch") { sendToPet("pet:set-window-perch", settings.windowPerch); if (windowTracker) { if (settings.windowPerch) windowTracker.start(); else windowTracker.stop(); } }
   refreshTrayMenu();
   if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send("settings:changed", settings);
   console.log("SETTING:" + key + "=" + JSON.stringify(value));
@@ -347,6 +350,12 @@ function buildContextMenu() {
       },
     },
     {
+      label: "爬窗口",
+      type: "checkbox",
+      checked: settings.windowPerch,
+      click: (menuItem) => updateSetting("windowPerch", menuItem.checked),
+    },
+    {
       label: "切换角色",
       submenu: CHARACTERS.map((c) => ({
         label: c.label,
@@ -508,6 +517,18 @@ function createWindow() {
 // IPC handlers
 ipcMain.handle("pet:get-character", () => settings.character);
 ipcMain.handle("pet:get-anim-mode", () => settings.animMode);
+ipcMain.handle("pet:get-window-perch", () => settings.windowPerch);
+
+let windowTracker = null;
+function startWindowTracker() {
+  windowTracker = new WindowTracker(
+    (list) => sendToPet("pet:windows", list),
+    (rect) => {
+      try { return screen.screenToDipRect(win || null, rect); } catch (_) { return rect; }
+    }
+  );
+  if (settings.windowPerch) windowTracker.start();
+}
 
 let lastCursorX = -99999;
 let lastCursorY = -99999;
@@ -608,6 +629,7 @@ app.whenReady().then(() => {
   createWindow();
   startScheduler();
   startCursorTracker();
+  startWindowTracker();
   // Smoke-test exit hook when PET_SMOKE_TEST=1
   if (process.env.PET_SMOKE_TEST === "1") {
     setTimeout(() => {
@@ -616,6 +638,8 @@ app.whenReady().then(() => {
     }, 2500);
   }
 });
+
+app.on("before-quit", () => { if (windowTracker) windowTracker.stop(); });
 
 app.on("window-all-closed", () => {
   app.quit();
