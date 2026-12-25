@@ -13,4 +13,6 @@ contextBridge.exposeInMainWorld("petAPI", {
   onSetSleep: (cb) => ipcRenderer.on("pet:set-sleep", (_e, val) => cb(val)),
   onDropped: (cb) => ipcRenderer.on("pet:dropped", (_e, info) => cb(info)),
   onResetFloor: (cb) => ipcRenderer.on("pet:reset-floor", () => cb()),
+  onRemind: (cb) => ipcRenderer.on("pet:remind", (_e, info) => cb(info)),
+  onSayRandom: (cb) => ipcRenderer.on("pet:say-random", () => cb()),
 });

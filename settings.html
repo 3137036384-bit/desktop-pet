@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>提醒设置 - 学习时间</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 18px 20px;
+      font-family: "Microsoft YaHei", "微软雅黑", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+      background: #f7f3fc;
+      color: #3d2a5c;
+      font-size: 14px;
+    }
+    h1 { font-size: 18px; margin: 0 0 6px; }
+    p.tip { margin: 0 0 12px; color: #6d5a8c; font-size: 13px; line-height: 1.5; }
+    ul { list-style: none; padding: 0; margin: 0 0 12px; min-height: 40px; }
+    li {
+      display: flex; align-items: center; justify-content: space-between;
+      background: #fff; border: 1px solid #d9cdf0; border-radius: 10px;
+      padding: 7px 12px; margin-bottom: 6px; font-size: 16px;
+    }
+    li.empty { justify-content: center; color: #9a8ab5; font-size: 13px; }
+    button {
+      font-family: inherit; font-size: 14px; border-radius: 8px; border: 1px solid #b9a6e6;
+      background: #fff; color: #4b3670; padding: 5px 12px; cursor: pointer;
+    }
+    button.primary { background: #8d6bb8; border-color: #8d6bb8; color: #fff; }
+    button.del { border-color: #e0b4c8; color: #a04a70; padding: 3px 10px; }
+    .row { display: flex; gap: 8px; align-items: center; margin-bottom: 14px; }
+    input[type="time"] {
+      font-family: inherit; font-size: 16px; padding: 4px 8px; border: 1px solid #b9a6e6; border-radius: 8px;
+    }
+    .flags { background: #fff; border: 1px solid #d9cdf0; border-radius: 10px; padding: 8px 12px; margin-bottom: 14px; }
+    .flags label { display: block; padding: 3px 0; cursor: pointer; }
+    .bottom { display: flex; justify-content: space-between; align-items: center; }
+    #msg { color: #6a4fa0; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <h1>学习提醒时间</h1>
+  <p class="tip">到了设定的时间，桌宠会提醒你「该学习啦」。可以设置多个时间，每天都会提醒。最多 12 个。</p>
+  <ul id="list"></ul>
+  <div class="row">
+    <input type="time" id="time" value="20:00" />
+    <button class="primary" id="add">添加时间</button>
+  </div>
+  <div class="flags">
+    <label><input type="checkbox" id="studyReminder" /> 开启学习提醒</label>
+    <label><input type="checkbox" id="hourlyChime" /> 开启整点报时</label>
+    <label><input type="checkbox" id="waterReminder" /> 开启喝水提醒</label>
+    <label><input type="checkbox" id="quietHours" /> 免打扰时段（0:00–7:00 不提醒）</label>
+  </div>
+  <div class="bottom">
+    <span id="msg"></span>
+    <button id="close">关闭</button>
+  </div>
+  <script src="settings.js"></script>
+</body>
+</html>

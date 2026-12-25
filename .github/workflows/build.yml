@@ -24,6 +24,29 @@ jobs:
       - name: Package Windows app
         run: npx --yes @electron/packager@18 . DesktopPet --platform=win32 --arch=x64 --no-asar --icon=icon.ico --out=out --overwrite --ignore="^/out" --ignore="^/.github" --electron-version=33.4.11
 
+      - name: Verify packaged app files
+        shell: pwsh
+        run: |
+          $app = "out/DesktopPet-win32-x64/resources/app"
+          $required = @(
+            "main.js",
+            "preload.js",
+            "renderer.js",
+            "index.html",
+            "settings.html",
+            "settings.js",
+            "settings-preload.js",
+            "package.json",
+            "assets/icon.png"
+          )
+          foreach ($rel in $required) {
+            $path = Join-Path $app $rel
+            if (-not (Test-Path $path)) {
+              throw "Missing packaged file: $rel"
+            }
+          }
+          Write-Host "Packaged app contains required v1.2 files."
+
       - name: Keep only zh-CN and en-US locales
         shell: pwsh
         run: |
@@ -47,12 +70,12 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1
-          name: 桌面宠物 v1.1
+          tag_name: v1.2
+          name: 桌面宠物 v1.2
           body: |
-            ## 桌面宠物 v1.1
+            ## 桌面宠物 v1.2
 
-            Q版桌面宠物 Windows 版本。本版新增第二位角色「白鲸」，可在右键菜单中切换角色。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
+            Q版桌面宠物 Windows 版本。本版新增说话气泡、整点报时、喝水提醒、学习提醒和提醒设置窗口。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
 
             ### 使用步骤
             1. 下载 DesktopPet-Windows.zip
@@ -61,12 +84,11 @@ jobs:
             4. 若出现 Windows SmartScreen 提示，点击「更多信息」，再点击「仍要运行」
             5. 退出：在桌宠或系统托盘图标上点右键，选择「退出桌面宠物」
 
-            ### 互动玩法
-            - 待机眨眼、自动散步
-            - 左键单击互动
-            - 按住左键拖拽
-            - 约 1 分钟无互动会打瞌睡
-            - 右键菜单「切换角色」：可选择「紫夜」或「白鲸」，下次打开会记住上次选择
+            ### 本版更新
+            - 说话气泡：点击、打招呼、叫醒、整点报时和提醒时会说话
+            - 整点报时、喝水提醒、学习提醒（可在右键「提醒设置」中开关）
+            - 「设置学习时间…」打开设置窗口，可添加多个学习时间
+            - 仍可切换「紫夜」和「白鲸」
           files: DesktopPet-Windows.zip
           make_latest: true
           overwrite_files: true
