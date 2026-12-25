@@ -32,6 +32,7 @@ jobs:
             "main.js",
             "preload.js",
             "renderer.js",
+            "behavior-controller.js",
             "rig-engine.js",
             "win-windows.js",
             "index.html",
@@ -60,7 +61,7 @@ jobs:
           if (Test-Path "out/DesktopPet-win32-x64/resources/app.asar") {
             throw "Expected --no-asar packaging so helper scripts stay on disk"
           }
-          Write-Host "Packaged app contains required v2.1 files, including win-windows.js and rig assets."
+          Write-Host "Packaged app contains required v2.2 files, including behavior-controller.js."
 
       - name: Keep only zh-CN and en-US locales
         shell: pwsh
@@ -85,12 +86,12 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.1
-          name: 桌面宠物 v2.1
+          tag_name: v2.2
+          name: 桌面宠物 v2.2
           body: |
-            ## 桌面宠物 v2.1
+            ## 桌面宠物 v2.2
 
-            Q版桌面宠物 Windows 版本。本版新增摸头、戳脸、双击跳舞，以及爬窗口、坐窗边；睡觉也升级为分层动画。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
+            Q版桌面宠物 Windows 版本。本版优化自然待机、动作衔接和性能，并新增「行为与外观」设置。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
 
             ### 使用步骤
             1. 下载 DesktopPet-Windows.zip
@@ -100,10 +101,10 @@ jobs:
             5. 退出：在桌宠或系统托盘图标上点右键，选择「退出桌面宠物」
 
             ### 本版更新
-            - 摸头、戳脸、双击跳舞
-            - 她可以爬到窗口顶边散步或坐在窗边；右键菜单可开关「爬窗口」
-            - 睡觉升级为分层动画：困倦半眯眼、闭眼入睡、叫醒时打哈欠
-            - 仍支持分层动画、说话气泡、提醒，以及「紫夜」/「白鲸」切换
+            - 更自然的待机：随机眨眼、视线游移、轻微歪头和重心微动
+            - 姿态与表情分离叠加，坐下和起身过渡更平滑
+            - 启动时只加载当前角色资源，待机与睡眠时自动降频
+            - 右键「行为与外观」可调整自主活动频率、眼神追踪、安静模式和粒子效果
           files: DesktopPet-Windows.zip
           make_latest: true
           overwrite_files: true

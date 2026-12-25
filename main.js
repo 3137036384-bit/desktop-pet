@@ -42,6 +42,11 @@ const DEFAULTS = {
   character: "ziye",
   animMode: "rig", // "rig" (高级分层动画) | "classic" (经典帧动画)
   windowPerch: true, // 爬窗口
+  activityFreq: "medium", // low | medium | high
+  gazeMode: "mouse", // mouse | wander | rest
+  quietMode: false, // 安静模式：暂停自主移动，保留点击和摸头互动
+  particles: true, // 粒子效果开关
+  lastPos: null, // { x, y } 记住上次窗口位置
   hourlyChime: true,
   waterReminder: true,
   waterIntervalMin: 60,
@@ -77,7 +82,10 @@ function loadSettings() {
     if (data && typeof data === "object") {
       if (CHARACTERS.some((c) => c.id === data.character)) settings.character = data.character;
       if (data.animMode === "rig" || data.animMode === "classic") settings.animMode = data.animMode;
-      for (const k of ["hourlyChime", "waterReminder", "studyReminder", "randomTalk", "quietHours", "windowPerch"]) {
+      if (["low", "medium", "high"].includes(data.activityFreq)) settings.activityFreq = data.activityFreq;
+      if (["mouse", "wander", "rest"].includes(data.gazeMode)) settings.gazeMode = data.gazeMode;
+      if (data.lastPos && typeof data.lastPos.x === "number" && typeof data.lastPos.y === "number") settings.lastPos = { x: Math.round(data.lastPos.x), y: Math.round(data.lastPos.y) };
+      for (const k of ["hourlyChime", "waterReminder", "studyReminder", "randomTalk", "quietHours", "windowPerch", "quietMode", "particles"]) {
         if (typeof data[k] === "boolean") settings[k] = data[k];
       }
       if (WATER_CHOICES.includes(Number(data.waterIntervalMin))) settings.waterIntervalMin = Number(data.waterIntervalMin);
@@ -123,6 +131,9 @@ function updateSetting(key, value) {
   saveSettings();
   if (key === "waterReminder" || key === "waterIntervalMin") scheduleWater();
   if (key === "windowPerch") { sendToPet("pet:set-window-perch", settings.windowPerch); if (windowTracker) { if (settings.windowPerch) windowTracker.start(); else windowTracker.stop(); } }
+  if (["activityFreq", "gazeMode", "quietMode", "particles", "windowPerch"].includes(key)) {
+    sendToPet("pet:prefs-changed", { activityFreq: settings.activityFreq, gazeMode: settings.gazeMode, quietMode: settings.quietMode, particles: settings.particles, windowPerch: settings.windowPerch });
+  }
   refreshTrayMenu();
   if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send("settings:changed", settings);
   console.log("SETTING:" + key + "=" + JSON.stringify(value));
@@ -382,6 +393,40 @@ function buildContextMenu() {
       ],
     },
     {
+      label: "行为与外观",
+      submenu: [
+        {
+          label: "自主活动频率",
+          submenu: [
+            { label: "低（更安静）", type: "radio", checked: settings.activityFreq === "low", click: () => updateSetting("activityFreq", "low") },
+            { label: "中（默认）", type: "radio", checked: settings.activityFreq === "medium", click: () => updateSetting("activityFreq", "medium") },
+            { label: "高（稍活泼）", type: "radio", checked: settings.activityFreq === "high", click: () => updateSetting("activityFreq", "high") },
+          ],
+        },
+        {
+          label: "眼神追踪模式",
+          submenu: [
+            { label: "跟随鼠标（默认）", type: "radio", checked: settings.gazeMode === "mouse", click: () => updateSetting("gazeMode", "mouse") },
+            { label: "自主游移", type: "radio", checked: settings.gazeMode === "wander", click: () => updateSetting("gazeMode", "wander") },
+            { label: "休息（不追踪）", type: "radio", checked: settings.gazeMode === "rest", click: () => updateSetting("gazeMode", "rest") },
+          ],
+        },
+        { type: "separator" },
+        {
+          label: "安静模式（暂停自主移动）",
+          type: "checkbox",
+          checked: settings.quietMode,
+          click: (item) => updateSetting("quietMode", item.checked),
+        },
+        {
+          label: "粒子效果（爱心 / 音符 / Zzz）",
+          type: "checkbox",
+          checked: settings.particles,
+          click: (item) => updateSetting("particles", item.checked),
+        },
+      ],
+    },
+    {
       label: "提醒设置",
       submenu: [
         {
@@ -518,6 +563,20 @@ function createWindow() {
 ipcMain.handle("pet:get-character", () => settings.character);
 ipcMain.handle("pet:get-anim-mode", () => settings.animMode);
 ipcMain.handle("pet:get-window-perch", () => settings.windowPerch);
+ipcMain.handle("pet:get-prefs", () => ({
+  activityFreq: settings.activityFreq,
+  gazeMode: settings.gazeMode,
+  quietMode: settings.quietMode,
+  particles: settings.particles,
+  windowPerch: settings.windowPerch,
+}));
+ipcMain.handle("pet:is-debug", () => process.env.PET_DEBUG === "1");
+ipcMain.on("pet:save-pos", (_e, pos) => {
+  if (pos && typeof pos.x === "number" && typeof pos.y === "number") {
+    settings.lastPos = { x: Math.round(pos.x), y: Math.round(pos.y) };
+    saveSettings();
+  }
+});
 
 let windowTracker = null;
 function startWindowTracker() {
@@ -536,7 +595,7 @@ let cursorTimer = null;
 function startCursorTracker() {
   if (cursorTimer) clearInterval(cursorTimer);
   cursorTimer = setInterval(() => {
-    if (!win || win.isDestroyed() || isSleeping) return;
+    if (!win || win.isDestroyed() || isSleeping || (settings.gazeMode !== "mouse" && !isDragging)) return;
     const c = screen.getCursorScreenPoint();
     if (c.x === lastCursorX && c.y === lastCursorY) return;
     lastCursorX = c.x;
