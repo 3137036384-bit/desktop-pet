@@ -361,7 +361,8 @@
     if (!src) return { x: 0, y: 0, fresh: false };
     const headX = posX + SIDE + PET * 0.5;
     const headY = posY + (WIN_H - PET) + PET * 0.34;
-    const fresh = Boolean(window.__petTestCursor) || (performance.now() - lastCursorMoveTime < 2600);
+    const mouseHoldMs = ((bc.getPersonality(character).gaze || {}).mouseHold || 2.6) * 1000;
+    const fresh = Boolean(window.__petTestCursor) || (performance.now() - lastCursorMoveTime < mouseHoldMs);
     return { x: Math.tanh((src.x - headX) / 240), y: Math.tanh((src.y - headY) / 220), fresh };
   }
 
@@ -435,11 +436,12 @@
   function playInteractionEffect(type, options = {}) {
     feedbackStats.effectsFired++;
     if (type === "petting") {
-      rig.triggerPetPulse(options.dir !== undefined ? options.dir : 1);
+      rig.triggerPetPulse(options.dir !== undefined ? options.dir : 1, (bc.getPersonality(character).feedback || {}).pet || 1);
     } else if (type === "pout") {
-      rig.triggerCheekPoke(options.side !== undefined ? options.side : -1);
+      rig.triggerCheekPoke(options.side !== undefined ? options.side : -1, (bc.getPersonality(character).feedback || {}).poke || 1);
     } else if (type === "happy") {
-      const scale = options.scale !== undefined ? options.scale : bc.getPersonality(character).happyScale;
+      const pc = bc.getPersonality(character);
+      const scale = options.scale !== undefined ? options.scale : (pc.happyScale || 1) * ((pc.feedback && pc.feedback.happy) || 1);
       rig.triggerHappyBurst(scale);
     } else if (type === "dance") {
       rig.triggerDanceStart();
@@ -735,7 +737,8 @@
     } else if (action === "sit_rest") {
       // Try hopping onto a window ledge occasionally if available, otherwise autonomous ground sit
       if (prefs.windowPerch && !prefs.quietMode && bc.allowsProactive("perch_climb") && desktopWindows.length > 0 && performance.now() >= nextPerchTryAt && !perchedWin) {
-        nextPerchTryAt = performance.now() + 60000 + Math.random() * 50000;
+        const perchPref = bc.getPersonality(character).perchPreference || 1;
+        nextPerchTryAt = performance.now() + (60000 + Math.random() * 50000) / Math.max(0.25, perchPref);
         const cands = desktopWindows.filter((w) => w.width >= 220 && w.y >= 150 && w.y < workArea.y + workArea.height - 90);
         if (cands.length > 0) {
           const w = cands[Math.floor(Math.random() * cands.length)];
@@ -907,6 +910,7 @@
               lookX: look.x,
               lookY: look.y,
               cursorFresh: look.fresh,
+              personality: bc.getPersonality(character),
               gazeMode: prefs.gazeMode,
               particlesEnabled: prefs.particles,
               drowsy,

@@ -142,6 +142,7 @@
 
     // Complete runtime state reset for character switching (never leaks old expressions, particles, timers, or springs)
     resetState(opts = {}) {
+      this.personality = null; // re-supplied by the next update from the active character config
       const perched = Boolean(opts.perched);
       this._accum = 0;
       this._sleepAccum = 0;
@@ -282,19 +283,19 @@
       }
     }
 
-    triggerPetPulse(dir = 1) {
+    triggerPetPulse(dir = 1, scale = 1.0) {
       this.petTiltDir = dir >= 0 ? 1 : -1;
-      this.springs.bounceY.impulse(42);
+      this.springs.bounceY.impulse(42 * scale);
       this.springs.hairSideL.impulse(-14 * this.petTiltDir);
       this.springs.hairSideR.impulse(-14 * this.petTiltDir);
       this.springs.earringL.impulse(12 * this.petTiltDir);
       this.springs.earringR.impulse(12 * this.petTiltDir);
     }
 
-    triggerCheekPoke(side = -1) {
+    triggerCheekPoke(side = -1, scale = 1.0) {
       this.poutSide = side;
-      this.springs.recoilX.impulse(-side * 160);
-      this.springs.bounceY.impulse(-60);
+      this.springs.recoilX.impulse(-side * 160 * scale);
+      this.springs.bounceY.impulse(-60 * scale);
       this.springs.hairBackL.impulse(-side * 24);
       this.springs.hairBackR.impulse(-side * 24);
     }
@@ -408,6 +409,14 @@
       const vy = opts.vy || 0;
       const behavior = opts.behavior || "calm";
       const bMeta = opts.behaviorMeta || {};
+      // Personality (v2.3): multipliers from characters-config.js, passed in by renderer; defaults = v2.2.3 behaviour
+      const pers = opts.personality || null;
+      if (pers) this.personality = pers;
+      const pGaze = (pers && pers.gaze) || {};
+      const pMotion = (pers && pers.motion) || {};
+      const gazeSpeed = pGaze.speed || 1;
+      const eyeAmp = pMotion.eye || 1;
+      const headAmp = pMotion.head || 1;
 
       if (this.wakeTimer > 0) this.wakeTimer = Math.max(0, this.wakeTimer - dt);
       if (this.doubleBlinkCooldown > 0) this.doubleBlinkCooldown = Math.max(0, this.doubleBlinkCooldown - dt);
@@ -425,8 +434,9 @@
       } else if (gazeMode === "mouse" && opts.cursorFresh) {
         // Mouse attention: mirror X when walking left
         const rx = loco === "walk" && facing === -1 ? -opts.lookX : opts.lookX;
-        desiredX = Math.max(-1, Math.min(1, rx || 0));
-        desiredY = Math.max(-1, Math.min(1, opts.lookY || 0));
+        const mg = pGaze.mouseGain || 1;
+        desiredX = Math.max(-1, Math.min(1, (rx || 0) * mg));
+        desiredY = Math.max(-1, Math.min(1, (opts.lookY || 0) * mg));
         this.gazeHoldTimer = 1.05; // minimum hold before drifting back after mouse leaves
       } else {
         // Autonomous calm gaze wander with long fixation hold times (never darts back and forth)
@@ -436,12 +446,15 @@
           desiredY = this.gazeTargetY * 0.992;
         } else {
           if (this.t >= this.wanderNextAt) {
-            this.wanderNextAt = this.t + 3.8 + Math.random() * 4.2;
-            if (Math.random() < 0.50) {
+            const hold = pGaze.hold || [3.8, 8.0];
+            this.wanderNextAt = this.t + hold[0] + Math.random() * Math.max(0, hold[1] - hold[0]);
+            const centerChance = pGaze.centerChance !== undefined ? pGaze.centerChance : 0.5;
+            const range = pGaze.range || 1;
+            if (Math.random() < centerChance) {
               this.wanderX = 0; this.wanderY = 0;
             } else {
-              this.wanderX = (Math.random() - 0.5) * 0.78;
-              this.wanderY = (Math.random() - 0.5) * 0.38;
+              this.wanderX = (Math.random() - 0.5) * 0.78 * range;
+              this.wanderY = (Math.random() - 0.5) * 0.38 * range;
             }
           }
           desiredX = this.wanderX;
@@ -450,16 +463,16 @@
       }
 
       // Eyes respond faster & wider; head responds slower & smaller amplitude
-      const kTarget = 1 - Math.exp(-4.6 * dt);
+      const kTarget = 1 - Math.exp(-4.6 * gazeSpeed * dt);
       this.gazeTargetX += (desiredX - this.gazeTargetX) * kTarget;
       this.gazeTargetY += (desiredY - this.gazeTargetY) * kTarget;
 
-      const kEye = 1 - Math.exp(-13.5 * dt);
-      const kHead = 1 - Math.exp(-3.2 * dt);
-      this.eyeLookX += (this.gazeTargetX - this.eyeLookX) * kEye;
-      this.eyeLookY += (this.gazeTargetY - this.eyeLookY) * kEye;
-      this.headLookX += (this.gazeTargetX * 0.72 - this.headLookX) * kHead;
-      this.headLookY += (this.gazeTargetY * 0.68 - this.headLookY) * kHead;
+      const kEye = 1 - Math.exp(-13.5 * gazeSpeed * dt);
+      const kHead = 1 - Math.exp(-3.2 * gazeSpeed * dt);
+      this.eyeLookX += (this.gazeTargetX * eyeAmp - this.eyeLookX) * kEye;
+      this.eyeLookY += (this.gazeTargetY * eyeAmp - this.eyeLookY) * kEye;
+      this.headLookX += (this.gazeTargetX * 0.72 * headAmp - this.headLookX) * kHead;
+      this.headLookY += (this.gazeTargetY * 0.68 * headAmp - this.headLookY) * kHead;
 
       // ---- 2. Orthogonal Locomotion + Overlay smooth blending with safe clamped end states ----
       const sitStep = (loco === "sit" ? 1 : -1) * dt * 2.1; // ~0.48s smooth sit-down / stand-up
@@ -493,7 +506,8 @@
       this.behaviorTilt += (tiltGoal - this.behaviorTilt) * (1 - Math.exp(-3.5 * dt));
 
       // Subtle low-frequency standing weight shift
-      const shiftGoal = loco === "idle" && ov === "none" ? Math.sin(this.t * 0.34) * 1.9 + Math.sin(this.t * 0.16) * 0.9 : 0;
+      const swayAmp = pMotion.sway || 1;
+      const shiftGoal = loco === "idle" && ov === "none" ? (Math.sin(this.t * 0.34) * 1.9 + Math.sin(this.t * 0.16) * 0.9) * swayAmp : 0;
       this.weightShiftX += (shiftGoal - this.weightShiftX) * (1 - Math.exp(-1.8 * dt));
 
       // ---- 3. Randomized natural blink (2.8 - 6.2s + occasional double blink with long cooldown) ----
@@ -815,7 +829,8 @@
       const hSum = hShy + hPout + hHappy + hDance + hSurp;
       const hScale = hSum > 1 ? 1 / hSum : 1;
 
-      const shyTilt = (this.shyAmt * hScale) * 0.095 * this.petTiltDir;
+      const shyPers = (this.personality && this.personality.feedback && this.personality.feedback.shy) || 1;
+      const shyTilt = (this.shyAmt * hScale) * 0.095 * Math.min(1.35, shyPers) * this.petTiltDir;
       const poutTilt = (this.poutAmt * hScale) * -0.06 * (this.poutSide || 1);
       const sleepHeadTilt = this.sleepAmt * (0.135 + breath * 0.02);
       const drowsyNod = this.drowsyAmt * 0.05;

@@ -1,18 +1,10 @@
 // Restrained autonomous BehaviorController + Overlay Crossfade & Declarative Priority Rules (v2.2.2)
 // v2.2.3: explicit quiet-mode rules, injectable seeded RNG (mulberry32), debug-only decision log
 (() => {
-  const PERSONALITY = {
-    ziye: {
-      weights: { zone_out: 3.2, look_edge: 2.0, head_tilt: 1.8, double_blink: 1.4, sit_rest: 2.4, walk: 0.9, short_doze: 1.6 },
-      happyScale: 0.88,
-      baseInterval: [16, 30],
-    },
-    baijing: {
-      weights: { zone_out: 1.8, look_edge: 2.1, head_tilt: 2.2, double_blink: 1.4, sit_rest: 1.4, walk: 2.5, short_doze: 1.0 },
-      happyScale: 1.12,
-      baseInterval: [12, 24],
-    },
-  };
+  // Personality comes from characters-config.js (v2.3). No per-character logic lives here.
+  const Characters = (typeof module !== "undefined" && module.exports && typeof require === "function")
+    ? require("./characters-config.js")
+    : (typeof window !== "undefined" ? window.PetCharacters : globalThis.PetCharacters);
 
   const FREQ_MULT = { low: 1.75, medium: 1.0, high: 0.6 };
 
@@ -166,7 +158,7 @@
     }
 
     getPersonality(charId) {
-      return PERSONALITY[charId] || PERSONALITY.ziye;
+      return Characters.getCharacterConfig(charId);
     }
 
     // Returns smooth per-overlay weights for rig-engine.js crossfade & channel blending
@@ -628,33 +620,16 @@
         this._logDecision({ kind: "decision", candidates: cand, totalWeight: +totalW.toFixed(3), roll: +rollValue.toFixed(3), picked: chosen, ramp: +ramp.toFixed(2), quiet: this.getQuietState().phase });
       }
 
-      let dur = 3.0;
-      let cd = 30;
+      const dRange = pers.durations[chosen] || [3.0, 0];
+      const dur = dRange[0] + this.rng() * (dRange[1] || 0);
+      let cd = pers.cooldowns[chosen] !== undefined ? pers.cooldowns[chosen] : 30;
+      if (chosen === "walk") cd = cd * mult;
       const meta = {};
-      if (chosen === "zone_out") {
-        dur = 4.5 + this.rng() * 4.0;
-        cd = 34;
-      } else if (chosen === "look_edge") {
-        dur = 2.8 + this.rng() * 2.4;
-        cd = 28;
+      if (chosen === "look_edge") {
         meta.dirX = this.rng() < 0.5 ? -0.75 : 0.75;
         meta.dirY = (this.rng() - 0.5) * 0.30;
       } else if (chosen === "head_tilt") {
-        dur = 2.8 + this.rng() * 2.2;
-        cd = 38;
-        meta.tilt = (this.rng() < 0.5 ? -1 : 1) * (0.044 + this.rng() * 0.024);
-      } else if (chosen === "double_blink") {
-        dur = 1.0;
-        cd = 45;
-      } else if (chosen === "short_doze") {
-        dur = 4.2 + this.rng() * 3.0;
-        cd = 65;
-      } else if (chosen === "sit_rest") {
-        dur = 7.5 + this.rng() * 6.0;
-        cd = 65;
-      } else if (chosen === "walk") {
-        dur = 3.0 + this.rng() * 3.8;
-        cd = 45 * mult;
+        meta.tilt = (this.rng() < 0.5 ? -1 : 1) * (0.044 + this.rng() * 0.024) * ((pers.motion && pers.motion.tilt) || 1);
       }
 
       this.behavior = chosen;

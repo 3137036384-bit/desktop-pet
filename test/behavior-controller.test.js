@@ -53,7 +53,7 @@ test("cooldowns: a chosen behavior is not re-picked while cooling down; no immed
     for (const x of acts) {
       if (last[x.a] !== undefined) {
         const gap = x.t - last[x.a];
-        const minCd = { double_blink: 45, sit_rest: 65, short_doze: 65, head_tilt: 38, zone_out: 34, look_edge: 28, walk: 27 }[x.a];
+        const cfgCd = require("../characters-config.js").getCharacterConfig(charId).cooldowns; const minCd = x.a === "walk" ? cfgCd.walk * 0.6 : cfgCd[x.a];
         assert.ok(gap >= minCd - 0.2, `${x.a} repeated after ${gap}s < cooldown ${minCd}`);
       }
       last[x.a] = x.t;

@@ -36,6 +36,7 @@ jobs:
             "preload.js",
             "renderer.js",
             "runtime-guards.js",
+            "characters-config.js",
             "behavior-controller.js",
             "rig-engine.js",
             "win-windows.js",
@@ -47,6 +48,7 @@ jobs:
             "测试记录_v2.2.1.md",
             "测试记录_v2.2.2.md",
             "测试记录_v2.2.3.md",
+            "测试记录_v2.3.md",
             "手动实机检查清单_v2.2.3.md",
             "assets/icon.png",
             "assets/rig/ziye/rig.json",
@@ -72,7 +74,7 @@ jobs:
           if (Test-Path "out/DesktopPet-win32-x64/resources/app.asar") {
             throw "Expected --no-asar packaging so helper scripts stay on disk"
           }
-          Write-Host "Packaged app contains required v2.2.3 files and excludes test/."
+          Write-Host "Packaged app contains required v2.3 files and excludes test/."
 
       - name: Keep only zh-CN and en-US locales
         shell: pwsh
@@ -97,12 +99,12 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.2.3
-          name: 桌面宠物 v2.2.3
+          tag_name: v2.3
+          name: 桌面宠物 v2.3
           body: |
-            ## 桌面宠物 v2.2.3
+            ## 桌面宠物 v2.3
 
-            Q版桌面宠物 Windows 版本。本版完善安静模式规则、加入可复现随机数和运行时保护，并附带自动化测试。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
+            Q版桌面宠物 Windows 版本。本版为紫夜和白鲸加入性格配置，让两人的待机、视线和互动反馈更有区别。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
 
             ### 使用步骤
             1. 下载 DesktopPet-Windows.zip
@@ -112,10 +114,10 @@ jobs:
             5. 退出：在桌宠或系统托盘图标上点右键，选择「退出桌面宠物」
 
             ### 本版更新
-            - 安静模式：暂停走动、坐下等自主行为，仍保留点击、摸头和戳脸
-            - 关闭安静模式后，自主行为会逐渐恢复
-            - 行为随机数可复现，便于回归测试
-            - 新增 runtime-guards.js，约束帧间隔、睡眠降频和角色切换
+            - 新增 characters-config.js，集中配置每个角色的性格
+            - 紫夜更安静慵懒，白鲸更活泼、更爱散步
+            - 视线、动作幅度和互动反馈按角色配置调整
+            - 安静模式规则仍然优先于性格
           files: DesktopPet-Windows.zip
           make_latest: true
           overwrite_files: true
