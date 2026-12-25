@@ -1,21 +1,21 @@
-// Restrained autonomous BehaviorController + Locomotion/Overlay state machine (v2.2)
+// Restrained autonomous BehaviorController + Locomotion/Overlay state machine (v2.2.1)
 (() => {
   const PERSONALITY = {
     ziye: {
-      weights: { zone_out: 3.0, look_edge: 2.2, head_tilt: 2.0, double_blink: 2.0, sit_rest: 2.4, walk: 1.0, short_doze: 1.6 },
+      weights: { zone_out: 3.2, look_edge: 2.0, head_tilt: 1.8, double_blink: 1.4, sit_rest: 2.4, walk: 0.9, short_doze: 1.6 },
       happyScale: 0.88,
-      baseInterval: [14, 28],
+      baseInterval: [16, 30],
     },
     baijing: {
-      weights: { zone_out: 1.8, look_edge: 2.2, head_tilt: 2.2, double_blink: 2.0, sit_rest: 1.5, walk: 2.4, short_doze: 1.1 },
+      weights: { zone_out: 1.8, look_edge: 2.1, head_tilt: 2.2, double_blink: 1.4, sit_rest: 1.4, walk: 2.5, short_doze: 1.0 },
       happyScale: 1.12,
-      baseInterval: [11, 22],
+      baseInterval: [12, 24],
     },
   };
 
   const FREQ_MULT = { low: 1.75, medium: 1.0, high: 0.6 };
 
-  // Overlay priorities (higher wins / can interrupt lower)
+  // Overlay priorities (higher wins / can interrupt lower; single active overlay avoids parameter conflict)
   const OVERLAY_PRIO = {
     none: 0,
     wake: 2,
@@ -35,8 +35,9 @@
   class BehaviorController {
     constructor() {
       // Orthogonal state dimensions
-      this.locomotion = "idle"; // idle | walk | sit | fall | sleep | drag
-      this.overlay = "none";    // none | happy | shy | pout | surprised | petting | dance | wake
+      this.locomotion = "idle";   // idle | walk | sit | fall | sleep | drag
+      this.sitSource = "none";    // none | autonomous | perch | manual
+      this.overlay = "none";      // none | happy | shy | pout | surprised | petting | dance | wake
       this.overlayPhase = "none"; // none | enter | loop | exit
       this.overlayClock = 0;
       this.overlayEnter = 0.22;
@@ -49,9 +50,10 @@
       this.behaviorRemaining = 0;
       this.behaviorTotal = 0;
       this.behaviorMeta = {};
+      this.lastBehavior = null;
       this.cooldowns = {}; // behaviorName -> expiresAtSec
       this.clock = 0;
-      this.nextDecisionAt = 9 + Math.random() * 9;
+      this.nextDecisionAt = 11 + Math.random() * 10;
       this.lastUserInteractionAt = 0;
 
       // History log (capped to 120 entries, zero memory leak)
@@ -62,31 +64,88 @@
       return PERSONALITY[charId] || PERSONALITY.ziye;
     }
 
-    noteUserInteraction() {
+    // Complete state cleanup for character switching (preserves perched window if any)
+    resetForCharacterSwitch(charId, perched = false) {
+      this.clearOverlay(true);
+      this.behavior = "calm";
+      this.behaviorRemaining = 0;
+      this.behaviorTotal = 0;
+      this.behaviorMeta = {};
+      this.lastBehavior = null;
+      this.cooldowns = {};
+      this.locomotion = perched ? "sit" : "idle";
+      this.sitSource = perched ? "perch" : "none";
+      const [lo, hi] = this.getPersonality(charId).baseInterval;
+      this.nextDecisionAt = this.clock + lo * 0.7 + Math.random() * (hi - lo) * 0.6;
+    }
+
+    // Explicit interrupt policy when user interacts (User > Autonomous)
+    // - autonomous ground sit_rest: cancel behavior & trigger smooth stand-up (overlay plays in parallel)
+    // - perched window sit: keep seated, cancel non-posture behavior timer only
+    // - autonomous walk: keep walking so overlay (e.g. happy) composes with walk; drag/fall/sleep cancels walk
+    // - subtle idle behaviors (zone_out/look_edge/head_tilt/short_doze/double_blink): cancel cleanly
+    noteUserInteraction(onAction) {
       this.lastUserInteractionAt = this.clock;
-      // Grace period after user interaction so autonomous behaviors don't interrupt
-      if (this.nextDecisionAt < this.clock + 12) {
-        this.nextDecisionAt = this.clock + 12 + Math.random() * 8;
+      // Grace period after user interaction so autonomous behaviors don't steal focus
+      const graceUntil = this.clock + 14 + Math.random() * 8;
+      if (this.nextDecisionAt < graceUntil) this.nextDecisionAt = graceUntil;
+
+      const wasAutonomousSit =
+        (this.behavior === "sit_rest" && this.sitSource !== "perch") ||
+        (this.locomotion === "sit" && this.sitSource === "autonomous");
+
+      if (wasAutonomousSit) {
+        this.behavior = "calm";
+        this.behaviorRemaining = 0;
+        this.behaviorMeta = {};
+        this.sitSource = "none";
+        if (onAction) onAction("stand_up", { reason: "user_interaction" });
+        return;
       }
-      if (this.behavior !== "calm") {
+
+      if (this.behavior === "walk" && this.locomotion === "walk") {
+        // Let normal click/pet overlay compose with walking instead of abruptly freezing walk
+        return;
+      }
+
+      if (this.behavior !== "calm" && this.behavior !== "sleep") {
         this.behavior = "calm";
         this.behaviorRemaining = 0;
         this.behaviorMeta = {};
       }
     }
 
-    setLocomotion(next) {
-      if (this.locomotion === next) return;
+    // Explicit locomotion enter/exit & priority rules
+    setLocomotion(next, opts = {}) {
+      const prev = this.locomotion;
+      if (next === "sit") {
+        this.sitSource = opts.sitSource || (prev === "sit" ? this.sitSource : "autonomous");
+      } else {
+        this.sitSource = "none";
+      }
+      if (prev === next) return;
       this.locomotion = next;
-      // Drag / fall / sleep have clear priority over playful overlays
+
+      // Drag / fall override walk & autonomous behaviors immediately
       if (next === "drag" || next === "fall") {
+        this.behavior = "calm";
+        this.behaviorRemaining = 0;
+        this.behaviorMeta = {};
         this.triggerOverlay("surprised", 0.14, 99, 0.25, true);
       } else if (next === "sleep") {
         this.clearOverlay(true);
         this.behavior = "sleep";
         this.behaviorRemaining = 0;
-      } else if (this.overlay === "surprised") {
-        this.exitOverlayNow();
+        this.behaviorMeta = {};
+      } else {
+        if (prev === "sleep") {
+          this.behavior = "calm";
+          this.behaviorRemaining = 0;
+          this.behaviorMeta = {};
+        }
+        if (this.overlay === "surprised") {
+          this.exitOverlayNow();
+        }
       }
     }
 
@@ -157,24 +216,35 @@
         }
       }
 
+      // Sleep stops autonomous behavior selection completely
+      if (this.locomotion === "sleep") return;
+
+      const mult = FREQ_MULT[ctx.activityFreq] || 1.0;
+
       // 2. Advance active lightweight behavior timer
       if (this.behaviorRemaining > 0) {
         this.behaviorRemaining = Math.max(0, this.behaviorRemaining - dt);
-        if (this.behaviorRemaining === 0 && this.locomotion !== "sleep") {
+        if (this.behaviorRemaining === 0) {
           const ended = this.behavior;
           this.behavior = "calm";
           this.behaviorMeta = {};
-          if (ended === "sit_rest" && this.locomotion === "sit" && !ctx.perched && ctx.onAction) {
-            ctx.onAction("stand_up", {});
+          // Enforce quiet gap between autonomous behaviors so the pet isn't constantly fidgeting
+          const quietGap = (9 + Math.random() * 8) * mult;
+          if (this.nextDecisionAt < this.clock + quietGap) {
+            this.nextDecisionAt = this.clock + quietGap;
+          }
+          if (ended === "sit_rest" && this.locomotion === "sit" && this.sitSource === "autonomous" && !ctx.perched && ctx.onAction) {
+            this.sitSource = "none";
+            ctx.onAction("stand_up", { reason: "timer_end" });
           }
         }
       }
 
       // 3. Restrained autonomous behavior scheduling
       if (
-        this.locomotion === "sleep" ||
         this.locomotion === "drag" ||
         this.locomotion === "fall" ||
+        this.locomotion === "walk" ||
         this.overlay === "dance" ||
         this.overlay === "petting" ||
         ctx.userActive
@@ -185,22 +255,26 @@
       if (this.clock < this.nextDecisionAt || this.behaviorRemaining > 0) return;
 
       const pers = this.getPersonality(ctx.charId);
-      const mult = FREQ_MULT[ctx.activityFreq] || 1.0;
       const [lo, hi] = pers.baseInterval;
       this.nextDecisionAt = this.clock + (lo + Math.random() * (hi - lo)) * mult;
 
-      // Filter eligible behaviors by cooldown, locomotion, and quietMode
-      const pool = [];
-      let totalW = 0;
+      // Filter eligible behaviors by cooldown, locomotion, quietMode, and no immediate repeat
+      const eligible = [];
       for (const [name, baseW] of Object.entries(pers.weights)) {
         if ((this.cooldowns[name] || 0) > this.clock) continue;
         if (ctx.quietMode && (name === "walk" || name === "sit_rest")) continue;
         if (this.locomotion === "sit" && name === "sit_rest") continue;
-        if (this.locomotion === "walk") continue;
-        pool.push([name, baseW]);
-        totalW += baseW;
+        eligible.push([name, baseW]);
       }
-      if (!pool.length || totalW <= 0) return;
+      if (!eligible.length) return;
+
+      // Avoid repeating the exact same behavior back-to-back when alternatives exist
+      const pool = eligible.length > 1
+        ? eligible.filter(([name]) => name !== this.lastBehavior)
+        : eligible;
+      let totalW = 0;
+      for (const [, w] of pool) totalW += w;
+      if (totalW <= 0) return;
 
       let roll = Math.random() * totalW;
       let chosen = pool[0][0];
@@ -209,37 +283,38 @@
         if (roll <= 0) { chosen = name; break; }
       }
 
-      // Execute chosen restrained behavior + set cooldown
+      // Execute chosen restrained behavior + set long cooldowns for natural pacing
       let dur = 3.0;
-      let cd = 25;
+      let cd = 30;
       const meta = {};
       if (chosen === "zone_out") {
         dur = 4.5 + Math.random() * 4.0;
-        cd = 28;
+        cd = 34;
       } else if (chosen === "look_edge") {
-        dur = 2.6 + Math.random() * 2.2;
-        cd = 22;
-        meta.dirX = Math.random() < 0.5 ? -0.78 : 0.78;
-        meta.dirY = (Math.random() - 0.5) * 0.35;
+        dur = 2.8 + Math.random() * 2.4;
+        cd = 28;
+        meta.dirX = Math.random() < 0.5 ? -0.75 : 0.75;
+        meta.dirY = (Math.random() - 0.5) * 0.30;
       } else if (chosen === "head_tilt") {
         dur = 2.8 + Math.random() * 2.2;
-        cd = 24;
-        meta.tilt = (Math.random() < 0.5 ? -1 : 1) * (0.048 + Math.random() * 0.028);
+        cd = 38;
+        meta.tilt = (Math.random() < 0.5 ? -1 : 1) * (0.044 + Math.random() * 0.024);
       } else if (chosen === "double_blink") {
         dur = 1.0;
-        cd = 16;
+        cd = 45;
       } else if (chosen === "short_doze") {
         dur = 4.2 + Math.random() * 3.0;
-        cd = 55;
+        cd = 65;
       } else if (chosen === "sit_rest") {
-        dur = 7.0 + Math.random() * 6.0;
-        cd = 55;
+        dur = 7.5 + Math.random() * 6.0;
+        cd = 65;
       } else if (chosen === "walk") {
         dur = 3.0 + Math.random() * 3.8;
-        cd = 38 * mult;
+        cd = 45 * mult;
       }
 
       this.behavior = chosen;
+      this.lastBehavior = chosen;
       this.behaviorTotal = dur;
       this.behaviorRemaining = dur;
       this.behaviorMeta = meta;

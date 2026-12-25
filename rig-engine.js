@@ -1,6 +1,7 @@
-// Live2D-like layered rig & spring-physics renderer v2.2 (fixed-timestep, lazy load, 3-mode gaze, orthogonal locomotion+overlay)
+// Live2D-like layered rig & spring-physics renderer v2.2.1 (fixed-timestep, low-compute sleep, state reset, 3-mode gaze)
 (() => {
   const FIXED_DT = 1 / 60;
+  const SLEEP_DT = 1 / 20;
 
   class Spring {
     constructor(stiffness = 120, damping = 12) {
@@ -18,11 +19,17 @@
       return this.x;
     }
     impulse(dv) { this.v += dv; }
+    reset() { this.x = 0; this.v = 0; }
   }
 
   function smoothstep(x) {
     const t = Math.max(0, Math.min(1, x));
     return t * t * (3 - 2 * t);
+  }
+
+  function clamp01(v) {
+    if (!Number.isFinite(v) || v < 0.0005) return 0;
+    return v > 1 ? 1 : v;
   }
 
   function drawBentStrip(ctx, img, bx, by, bw, bh, pivotY, bendPx, rotRad, strips = 10) {
@@ -49,12 +56,13 @@
       this.loaded = false;
       this.t = 0;
       this._accum = 0;
+      this._sleepAccum = 0;
 
       // 3-mode gaze state (mouse / wander / rest) with minimum fixation hold & smooth release
       this.gazeTargetX = 0;
       this.gazeTargetY = 0;
       this.gazeHoldTimer = 0;
-      this.wanderNextAt = 3.5;
+      this.wanderNextAt = 4.0;
       this.wanderX = 0;
       this.wanderY = 0;
       this.headLookX = 0;
@@ -67,12 +75,13 @@
       this.behaviorTilt = 0;
       this.zoneOutAmt = 0;
 
-      // Blink state (2.5 - 6.0 s randomized + occasional double-blink)
+      // Blink state (2.8 - 6.2 s randomized + occasional double-blink with long cooldown)
       this.blink = 0;
       this.blinkPhase = "open";
-      this.blinkTimer = 2.5 + Math.random() * 3.5;
+      this.blinkTimer = 2.8 + Math.random() * 3.4;
       this.blinkClock = 0;
       this.doubleBlinkQueued = false;
+      this.doubleBlinkCooldown = 25;
 
       // Smooth pose & expression weights (0..1)
       this.happyAmt = 0;
@@ -113,6 +122,59 @@
         bounceY:   new Spring(220, 14.5),
         recoilX:   new Spring(240, 13.5),
       };
+    }
+
+    resetAccumulator() {
+      this._accum = 0;
+      this._sleepAccum = 0;
+    }
+
+    // Complete runtime state reset for character switching (never leaks old expressions, particles, timers, or springs)
+    resetState(opts = {}) {
+      const perched = Boolean(opts.perched);
+      this._accum = 0;
+      this._sleepAccum = 0;
+      this.particles.length = 0;
+
+      this.gazeTargetX = 0; this.gazeTargetY = 0;
+      this.gazeHoldTimer = 0;
+      this.wanderX = 0; this.wanderY = 0;
+      this.wanderNextAt = this.t + 3.8 + Math.random() * 3.8;
+      this.headLookX = 0; this.headLookY = 0;
+      this.eyeLookX = 0; this.eyeLookY = 0;
+
+      this.weightShiftX = 0;
+      this.behaviorTilt = 0;
+      this.zoneOutAmt = 0;
+
+      this.blink = 0;
+      this.blinkPhase = "open";
+      this.blinkClock = 0;
+      this.blinkTimer = 2.8 + Math.random() * 3.4;
+      this.doubleBlinkQueued = false;
+      this.doubleBlinkCooldown = 25;
+
+      this.happyAmt = 0;
+      this.surprisedAmt = 0;
+      this.drowsyAmt = 0;
+      this.shyAmt = 0;
+      this.poutAmt = 0;
+      this.danceAmt = 0;
+      this.sitLinear = perched ? 1 : 0;
+      this.sitAmt = perched ? 1 : 0;
+      this.sleepLinear = 0;
+      this.sleepAmt = 0;
+
+      this.petTiltDir = 1;
+      this.poutSide = 0;
+      this.wakeTimer = 0;
+      this.zzzClock = 0;
+      this.danceNoteClock = 0;
+      this.petHeartClock = 0;
+      this.walkPhase = 0;
+      this.dancePhase = 0;
+
+      for (const s of Object.values(this.springs)) s.reset();
     }
 
     isReady(id) {
@@ -179,8 +241,9 @@
     }
 
     requestDoubleBlink() {
-      if (this.blinkPhase === "open") {
+      if (this.blinkPhase === "open" && this.doubleBlinkCooldown <= 0) {
         this.doubleBlinkQueued = true;
+        this.doubleBlinkCooldown = 38;
         this.blinkClock = this.blinkTimer;
       }
     }
@@ -269,6 +332,47 @@
       });
     }
 
+    // Low-compute sleep physics: runs at 20Hz fixed step via accumulator, skipping gaze/blink/expressions/10 unused springs
+    updateSleep(rawDt, opts) {
+      const clamped = Math.max(0, Math.min(0.25, rawDt || 0));
+      this._sleepAccum += clamped;
+      let steps = 0;
+      while (this._sleepAccum >= SLEEP_DT && steps < 4) {
+        this._stepSleepFixed(SLEEP_DT, opts);
+        this._sleepAccum -= SLEEP_DT;
+        steps++;
+      }
+      if (this._sleepAccum > SLEEP_DT * 3) this._sleepAccum = 0;
+    }
+
+    _stepSleepFixed(dt, opts) {
+      this.t += dt;
+      this.particlesEnabled = opts.particlesEnabled !== false;
+      this.sleepLinear = 1;
+      this.sleepAmt = 1;
+      this.blink = 1;
+      this.happyAmt = 0; this.surprisedAmt = 0; this.shyAmt = 0; this.poutAmt = 0; this.danceAmt = 0;
+
+      // Only step the 3 soft sleep-breeze springs (hairBackL/R + veil) — stable at 1/20s with zero jitter
+      const breeze = (Math.sin(this.t * 1.15) * 2.1 + Math.sin(this.t * 2.1) * 0.75) * 0.32;
+      this.springs.hairBackL.step(breeze, dt);
+      this.springs.hairBackR.step(breeze * 0.92, dt);
+      this.springs.veil.step(breeze * 1.15, dt);
+
+      // Gentle Zzz particles with exact lifetime
+      this.zzzClock += dt;
+      if (this.zzzClock >= 1.35) { this.zzzClock = 0; this._spawnZzz(); }
+      for (let i = this.particles.length - 1; i >= 0; i--) {
+        const p = this.particles[i];
+        p.life += dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        if (p.kind === "zzz") p.x += Math.sin(p.life * 3.2) * 9 * dt;
+        else p.vy *= Math.exp(-1.1 * dt);
+        if (p.life >= p.maxLife) this.particles.splice(i, 1);
+      }
+    }
+
     // Fixed-timestep accumulator wrapper (safe across pause/resume, long frames, dt spikes)
     update(rawDt, opts) {
       const clamped = Math.max(0, Math.min(0.1, rawDt || 0));
@@ -295,6 +399,7 @@
       const bMeta = opts.behaviorMeta || {};
 
       if (this.wakeTimer > 0) this.wakeTimer = Math.max(0, this.wakeTimer - dt);
+      if (this.doubleBlinkCooldown > 0) this.doubleBlinkCooldown = Math.max(0, this.doubleBlinkCooldown - dt);
 
       // ---- 1. 3-Mode Gaze Tracking (mouse / wander / rest) ----
       const gazeMode = loco === "sleep" ? "rest" : (opts.gazeMode || "mouse");
@@ -311,21 +416,21 @@
         const rx = loco === "walk" && facing === -1 ? -opts.lookX : opts.lookX;
         desiredX = Math.max(-1, Math.min(1, rx || 0));
         desiredY = Math.max(-1, Math.min(1, opts.lookY || 0));
-        this.gazeHoldTimer = 0.9; // minimum hold before drifting back after mouse leaves
+        this.gazeHoldTimer = 1.05; // minimum hold before drifting back after mouse leaves
       } else {
-        // Autonomous calm gaze wander (also used smoothly after mouse leaves — never snaps to zero!)
+        // Autonomous calm gaze wander with long fixation hold times (never darts back and forth)
         if (this.gazeHoldTimer > 0) {
           this.gazeHoldTimer -= dt;
-          desiredX = this.gazeTargetX * 0.992; // gentle ease toward center
+          desiredX = this.gazeTargetX * 0.992;
           desiredY = this.gazeTargetY * 0.992;
         } else {
           if (this.t >= this.wanderNextAt) {
-            this.wanderNextAt = this.t + 2.8 + Math.random() * 4.5;
-            if (Math.random() < 0.45) {
+            this.wanderNextAt = this.t + 3.8 + Math.random() * 4.2;
+            if (Math.random() < 0.50) {
               this.wanderX = 0; this.wanderY = 0;
             } else {
-              this.wanderX = (Math.random() - 0.5) * 0.85;
-              this.wanderY = (Math.random() - 0.5) * 0.45;
+              this.wanderX = (Math.random() - 0.5) * 0.78;
+              this.wanderY = (Math.random() - 0.5) * 0.38;
             }
           }
           desiredX = this.wanderX;
@@ -333,19 +438,19 @@
         }
       }
 
-      // Smoothly move fixation target (eyes faster than head!)
-      const kTarget = 1 - Math.exp(-5.0 * dt);
+      // Eyes respond faster & wider; head responds slower & smaller amplitude
+      const kTarget = 1 - Math.exp(-4.6 * dt);
       this.gazeTargetX += (desiredX - this.gazeTargetX) * kTarget;
       this.gazeTargetY += (desiredY - this.gazeTargetY) * kTarget;
 
       const kEye = 1 - Math.exp(-13.5 * dt);
-      const kHead = 1 - Math.exp(-4.2 * dt);
+      const kHead = 1 - Math.exp(-3.2 * dt);
       this.eyeLookX += (this.gazeTargetX - this.eyeLookX) * kEye;
       this.eyeLookY += (this.gazeTargetY - this.eyeLookY) * kEye;
-      this.headLookX += (this.gazeTargetX - this.headLookX) * kHead;
-      this.headLookY += (this.gazeTargetY - this.headLookY) * kHead;
+      this.headLookX += (this.gazeTargetX * 0.72 - this.headLookX) * kHead;
+      this.headLookY += (this.gazeTargetY * 0.68 - this.headLookY) * kHead;
 
-      // ---- 2. Orthogonal Locomotion + Overlay smooth blending ----
+      // ---- 2. Orthogonal Locomotion + Overlay smooth blending with safe clamped end states ----
       const sitStep = (loco === "sit" ? 1 : -1) * dt * 2.1; // ~0.48s smooth sit-down / stand-up
       this.sitLinear = Math.max(0, Math.min(1, this.sitLinear + sitStep));
       this.sitAmt = smoothstep(this.sitLinear);
@@ -355,24 +460,24 @@
       this.sleepAmt = smoothstep(this.sleepLinear);
 
       const kExpr = 1 - Math.exp(-11 * dt);
-      this.happyAmt += (((ov === "happy" || ov === "dance") ? ovW : 0) - this.happyAmt) * kExpr;
-      this.surprisedAmt += ((ov === "surprised" ? ovW : 0) - this.surprisedAmt) * kExpr;
-      this.shyAmt += (((ov === "shy" || ov === "petting") ? ovW : 0) - this.shyAmt) * kExpr;
-      this.poutAmt += ((ov === "pout" ? ovW : 0) - this.poutAmt) * kExpr;
-      this.danceAmt += ((ov === "dance" ? ovW : 0) - this.danceAmt) * kExpr;
+      this.happyAmt = clamp01(this.happyAmt + (((ov === "happy" || ov === "dance") ? ovW : 0) - this.happyAmt) * kExpr);
+      this.surprisedAmt = clamp01(this.surprisedAmt + ((ov === "surprised" ? ovW : 0) - this.surprisedAmt) * kExpr);
+      this.shyAmt = clamp01(this.shyAmt + (((ov === "shy" || ov === "petting") ? ovW : 0) - this.shyAmt) * kExpr);
+      this.poutAmt = clamp01(this.poutAmt + ((ov === "pout" ? ovW : 0) - this.poutAmt) * kExpr);
+      this.danceAmt = clamp01(this.danceAmt + ((ov === "dance" ? ovW : 0) - this.danceAmt) * kExpr);
 
       const drowsyGoal = (opts.drowsy || behavior === "short_doze") && loco !== "sleep" ? 1 : 0;
-      this.drowsyAmt += (drowsyGoal - this.drowsyAmt) * (1 - Math.exp(-3.2 * dt));
-      this.zoneOutAmt += ((behavior === "zone_out" ? 1 : 0) - this.zoneOutAmt) * (1 - Math.exp(-2.5 * dt));
+      this.drowsyAmt = clamp01(this.drowsyAmt + (drowsyGoal - this.drowsyAmt) * (1 - Math.exp(-3.2 * dt)));
+      this.zoneOutAmt = clamp01(this.zoneOutAmt + ((behavior === "zone_out" ? 1 : 0) - this.zoneOutAmt) * (1 - Math.exp(-2.5 * dt)));
 
-      const tiltGoal = behavior === "head_tilt" ? (bMeta.tilt || 0.05) : 0;
+      const tiltGoal = behavior === "head_tilt" ? (bMeta.tilt || 0.045) : 0;
       this.behaviorTilt += (tiltGoal - this.behaviorTilt) * (1 - Math.exp(-3.5 * dt));
 
-      // Subtle standing weight shift (very small, organic, quiet)
-      const shiftGoal = loco === "idle" && ov === "none" ? Math.sin(this.t * 0.42) * 2.2 + Math.sin(this.t * 0.19) * 1.1 : 0;
-      this.weightShiftX += (shiftGoal - this.weightShiftX) * (1 - Math.exp(-2.0 * dt));
+      // Subtle low-frequency standing weight shift
+      const shiftGoal = loco === "idle" && ov === "none" ? Math.sin(this.t * 0.34) * 1.9 + Math.sin(this.t * 0.16) * 0.9 : 0;
+      this.weightShiftX += (shiftGoal - this.weightShiftX) * (1 - Math.exp(-1.8 * dt));
 
-      // ---- 3. Randomized natural blink (2.5 - 6.0s + occasional double blink) ----
+      // ---- 3. Randomized natural blink (2.8 - 6.2s + occasional double blink with long cooldown) ----
       if (this.sleepAmt > 0.35) {
         this.blink = Math.min(1, 0.35 + this.sleepAmt * 0.72);
       } else if (this.surprisedAmt > 0.5 || this.happyAmt > 0.5 || this.shyAmt > 0.5) {
@@ -402,8 +507,11 @@
               this.doubleBlinkQueued = false;
               this.blinkTimer = 0.15;
             } else {
-              this.doubleBlinkQueued = Math.random() < 0.20;
-              this.blinkTimer = 2.5 + Math.random() * 3.5;
+              if (this.doubleBlinkCooldown <= 0 && Math.random() < 0.14) {
+                this.doubleBlinkQueued = true;
+                this.doubleBlinkCooldown = 38;
+              }
+              this.blinkTimer = 2.8 + Math.random() * 3.4;
             }
           }
         }
@@ -437,11 +545,11 @@
 
       if (loco === "sleep" && this.sleepAmt > 0.72) {
         this.zzzClock += dt;
-        if (this.zzzClock >= 1.25) { this.zzzClock = 0; this._spawnZzz(); }
+        if (this.zzzClock >= 1.35) { this.zzzClock = 0; this._spawnZzz(); }
       }
 
       // ---- 5. Restrained low-amplitude secondary spring physics ----
-      const calmFactor = loco === "sleep" ? 0.35 : (loco === "idle" || loco === "sit" ? 0.55 : 1.0);
+      const calmFactor = loco === "sleep" ? 0.32 : (loco === "idle" || loco === "sit" ? 0.50 : 1.0);
       const breeze = (Math.sin(this.t * 1.15) * 2.1 + Math.sin(this.t * 2.1) * 0.75) * calmFactor;
       const effVx = loco === "walk" && facing === -1 ? -vx : vx;
       const dragForce = Math.max(-22, Math.min(22, -effVx * 0.055));

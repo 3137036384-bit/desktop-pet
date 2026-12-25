@@ -189,12 +189,12 @@
 
   let animMode = "rig";
   let loaded = false;
+  let charSwitchToken = 0;
 
   async function ensureCharacterAssets(cid, mode) {
     if (mode === "rig") {
       const ok = await rig.loadCharacter(cid);
       if (ok) return true;
-      // Clear fallback: if rig fails to load, fall back to classic sprites so pet is never blank
       console.warn("Falling back to classic sprites for " + cid);
       return loadClassicCharacter(cid);
     } else {
@@ -202,24 +202,6 @@
       if (ok) return true;
       return rig.loadCharacter(cid);
     }
-  }
-
-  async function applyCharacter(id) {
-    if (!CHARACTERS[id]) id = "ziye";
-    character = id;
-    FRAME_COUNTS = CHARACTERS[id].counts;
-    FRAME_MS = CHARACTERS[id].ms;
-    frameIndex = 0;
-    lastFrameTime = performance.now();
-    await ensureCharacterAssets(id, animMode);
-    loaded = true;
-    drawCurrentFrame();
-    if (bubbleVisible) {
-      bubble.classList.remove("ziye", "baijing");
-      bubble.classList.add(character === "baijing" ? "baijing" : "ziye");
-      markBubbleDirty();
-    }
-    console.log("CHARACTER_ACTIVE:" + id);
   }
 
   // ---- Preferences & State ----
@@ -286,22 +268,87 @@
     return best;
   }
 
-  // Locomotion transition helper (keeps main process sleep notification in sync)
-  function setLocomotion(next, durationMs = 0) {
+  // Reset frame timestamps & physics accumulators on wake / visibilitychange / focus regain
+  let prevTick = performance.now();
+  let behAccumDt = 0;
+  let rigAccumDt = 0;
+  function resetFrameClock() {
+    prevTick = performance.now();
+    behAccumDt = 0;
+    rigAccumDt = 0;
+    rig.resetAccumulator();
+    if (sleepTickTimer !== null) { clearTimeout(sleepTickTimer); sleepTickTimer = null; scheduleNextTick(false); }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) resetFrameClock();
+  });
+  window.addEventListener("focus", resetFrameClock);
+
+  // Locomotion transition helper (tracks sitSource & keeps main process sleep notification in sync)
+  function setLocomotion(next, durationMs = 0, sitSource = null) {
     const wasSleeping = bc.locomotion === "sleep";
-    bc.setLocomotion(next);
+    const resolvedSitSrc = next === "sit" ? (sitSource || (perchedWin ? "perch" : "autonomous")) : "none";
+    bc.setLocomotion(next, { sitSource: resolvedSitSrc });
     frameIndex = 0;
     lastFrameTime = performance.now();
     if (next === "walk" && durationMs > 0) walkEndTime = performance.now() + durationMs;
+    else if (next !== "walk") walkEndTime = 0;
     const nowSleeping = bc.locomotion === "sleep";
-    if (wasSleeping !== nowSleeping) window.petAPI.notifySleepState(nowSleeping);
+    if (wasSleeping !== nowSleeping) {
+      window.petAPI.notifySleepState(nowSleeping);
+      if (!nowSleeping) resetFrameClock();
+    }
   }
 
-  // ---- Cursor & Hit-Testing ----
+  // ---- Cursor & Cached Hit-Testing ----
   let pointerDown = false, isDragging = false, downClientX = 0, downClientY = 0, ignoringMouse = false;
   let cursorScreen = null, lastCursorMoveTime = 0;
   let headHoverStart = 0, headRubDist = 0, lastHeadX = null, lastPetLineAt = 0;
   let clickDebounceTimer = null, pendingClickZone = "body";
+
+  let renderSeq = 0;
+  let hitTestReads = 0;
+  const hitCache = { clientX: -99999, clientY: -99999, renderSeq: -1, opaque: false };
+  function invalidateHitCache() { hitCache.renderSeq = -1; }
+
+  // Character switch with full state cleanup & race-free monotonic token
+  async function applyCharacter(id) {
+    if (!CHARACTERS[id]) id = "ziye";
+    const token = ++charSwitchToken;
+
+    // Load new character assets first while keeping current character visible (no blank flash!)
+    await ensureCharacterAssets(id, animMode);
+    if (token !== charSwitchToken) return; // superseded by a newer rapid switch
+
+    const wasSleeping = bc.locomotion === "sleep";
+    if (clickDebounceTimer) { clearTimeout(clickDebounceTimer); clickDebounceTimer = null; }
+    headHoverStart = 0; headRubDist = 0; lastHeadX = null;
+    walkEndTime = 0;
+
+    character = id;
+    FRAME_COUNTS = CHARACTERS[id].counts;
+    FRAME_MS = CHARACTERS[id].ms;
+    frameIndex = 0;
+    lastFrameTime = performance.now();
+    lastInteractionTime = performance.now();
+
+    // Complete runtime cleanup: cancel old overlays/behaviors/timers/particles/springs/gaze/blink
+    bc.resetForCharacterSwitch(id, Boolean(perchedWin));
+    rig.resetState({ perched: Boolean(perchedWin) });
+    if (wasSleeping) window.petAPI.notifySleepState(false);
+    resetFrameClock();
+
+    loaded = true;
+    invalidateHitCache();
+    drawCurrentFrame();
+    if (bubbleVisible) {
+      bubble.classList.remove("ziye", "baijing");
+      bubble.classList.add(character === "baijing" ? "baijing" : "ziye");
+      markBubbleDirty();
+    }
+    console.log("CHARACTER_ACTIVE:" + id);
+  }
 
   function computeLook() {
     const src = window.__petTestCursor || cursorScreen;
@@ -314,6 +361,7 @@
 
   function drawCurrentFrame() {
     if (!loaded) return;
+    renderSeq++;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
     if (animMode === "rig" && rig.isReady(character)) {
@@ -338,11 +386,26 @@
   }
 
   function isPetOpaqueAt(clientX, clientY) {
+    if (
+      hitCache.renderSeq === renderSeq &&
+      hitCache.clientX === clientX &&
+      hitCache.clientY === clientY
+    ) {
+      return hitCache.opaque;
+    }
     const rect = canvas.getBoundingClientRect();
     const x = Math.floor(((clientX - rect.left) / rect.width) * canvas.width);
     const y = Math.floor(((clientY - rect.top) / rect.height) * canvas.height);
-    if (x < 0 || y < 0 || x >= canvas.width || y >= canvas.height) return false;
-    return ctx.getImageData(x, y, 1, 1).data[3] > 15;
+    let opaque = false;
+    if (x >= 0 && y >= 0 && x < canvas.width && y < canvas.height) {
+      hitTestReads++;
+      opaque = ctx.getImageData(x, y, 1, 1).data[3] > 15;
+    }
+    hitCache.clientX = clientX;
+    hitCache.clientY = clientY;
+    hitCache.renderSeq = renderSeq;
+    hitCache.opaque = opaque;
+    return opaque;
   }
 
   function isOverBubble(clientX, clientY) {
@@ -356,26 +419,28 @@
     return { x: ((clientX - rect.left) / rect.width) * canvas.width, y: ((clientY - rect.top) / rect.height) * canvas.height };
   }
 
-  // ---- Interactions (overlay sits orthogonally on top of locomotion — e.g. shy while sitting stays sitting!) ----
+  // ---- Interactions (overlay sits orthogonally on top of locomotion; autonomous ground sit smoothly stands up!) ----
   window.addEventListener("mousemove", (e) => {
     if (isDragging || pointerDown) return;
-    const shouldIgnore = !(isPetOpaqueAt(e.clientX, e.clientY) || isOverBubble(e.clientX, e.clientY));
+    // Compute isPetOpaqueAt ONCE per mousemove and reuse!
+    const opaque = isPetOpaqueAt(e.clientX, e.clientY);
+    const shouldIgnore = !(opaque || isOverBubble(e.clientX, e.clientY));
     if (shouldIgnore !== ignoringMouse) {
       ignoringMouse = shouldIgnore;
       window.petAPI.setIgnoreMouse(shouldIgnore);
     }
-    if (animMode === "rig" && !shouldIgnore && bc.locomotion !== "sleep" && bc.locomotion !== "drag" && bc.locomotion !== "fall" && bc.overlay !== "dance") {
+    if (animMode === "rig" && opaque && bc.locomotion !== "sleep" && bc.locomotion !== "drag" && bc.locomotion !== "fall" && bc.overlay !== "dance") {
       const pt = canvasCoordsFromClient(e.clientX, e.clientY);
       const zone = rig.hitZone(character, pt.x, pt.y, canvas.width, canvas.height, bc.locomotion === "walk" && facing === -1);
       const now = performance.now();
-      if (zone === "head" && isPetOpaqueAt(e.clientX, e.clientY)) {
+      if (zone === "head") {
         if (!headHoverStart) headHoverStart = now;
         if (lastHeadX !== null) headRubDist += Math.abs(e.clientX - lastHeadX);
         const dir = lastHeadX !== null && e.clientX !== lastHeadX ? Math.sign(e.clientX - lastHeadX) : 1;
         lastHeadX = e.clientX;
         if (headRubDist >= 38 || now - headHoverStart >= 600) {
           lastInteractionTime = now;
-          bc.noteUserInteraction();
+          bc.noteUserInteraction(handleAutonomousAction);
           rig.triggerPetPulse(dir);
           bc.triggerOverlay("petting", 0.22, 1.35, 0.45);
           if (now - lastPetLineAt > 4200) { lastPetLineAt = now; say(pick(lines().petting)); }
@@ -393,7 +458,7 @@
     pointerDown = true; isDragging = false;
     downClientX = e.clientX; downClientY = e.clientY;
     lastInteractionTime = performance.now();
-    bc.noteUserInteraction();
+    bc.noteUserInteraction(handleAutonomousAction);
     try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
   });
 
@@ -412,7 +477,7 @@
     if (!pointerDown) return;
     pointerDown = false;
     lastInteractionTime = performance.now();
-    bc.noteUserInteraction();
+    bc.noteUserInteraction(handleAutonomousAction);
     try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
 
     if (isDragging) {
@@ -424,7 +489,7 @@
 
     if (bc.locomotion === "sleep") {
       if (clickDebounceTimer) { clearTimeout(clickDebounceTimer); clickDebounceTimer = null; }
-      setLocomotion(perchedWin ? "sit" : "idle");
+      setLocomotion(perchedWin ? "sit" : "idle", 0, perchedWin ? "perch" : "none");
       bc.triggerOverlay("wake", 0.18, 1.0, 0.35, true);
       rig.triggerWakeStretch();
       say(pick(lines().wake));
@@ -439,7 +504,7 @@
     if (clickDebounceTimer) {
       clearTimeout(clickDebounceTimer);
       clickDebounceTimer = null;
-      // Double-click -> dance (works on idle or sit!)
+      // Double-click -> dance (composes with idle or perched sit)
       bc.triggerOverlay("dance", 0.2, 3.2, 0.45);
       rig.triggerDanceStart();
       say(pick(lines().dance));
@@ -477,9 +542,9 @@
 
   function wakeAndReact() {
     lastInteractionTime = performance.now();
-    bc.noteUserInteraction();
+    bc.noteUserInteraction(handleAutonomousAction);
     if (bc.locomotion === "sleep") {
-      setLocomotion(perchedWin ? "sit" : "idle");
+      setLocomotion(perchedWin ? "sit" : "idle", 0, perchedWin ? "perch" : "none");
       rig.triggerWakeStretch();
     }
     if (bc.locomotion !== "drag" && bc.locomotion !== "fall") {
@@ -493,6 +558,7 @@
   window.petAPI.onSetAnimMode(async (m) => {
     animMode = m === "classic" ? "classic" : "rig";
     await ensureCharacterAssets(character, animMode);
+    invalidateHitCache();
     drawCurrentFrame();
     console.log("ANIM_MODE:" + animMode);
   });
@@ -500,7 +566,7 @@
     if (!p) return;
     prefs = Object.assign(prefs, p);
     if (!prefs.windowPerch && perchedWin) { clearPerch(); fallVy = 0; setLocomotion("fall"); }
-    if (prefs.quietMode && bc.locomotion === "walk") { setLocomotion(perchedWin ? "sit" : "idle"); }
+    if (prefs.quietMode && bc.locomotion === "walk") { setLocomotion(perchedWin ? "sit" : "idle", 0, perchedWin ? "perch" : "none"); }
   });
   window.petAPI.onSetWindowPerch((v) => {
     prefs.windowPerch = Boolean(v);
@@ -535,8 +601,8 @@
     } else {
       const wasSleeping = bc.locomotion === "sleep";
       lastInteractionTime = performance.now();
-      bc.noteUserInteraction();
-      setLocomotion(perchedWin ? "sit" : "idle");
+      bc.noteUserInteraction(handleAutonomousAction);
+      setLocomotion(perchedWin ? "sit" : "idle", 0, perchedWin ? "perch" : "none");
       if (wasSleeping) {
         bc.triggerOverlay("wake", 0.18, 1.0, 0.35, true);
         rig.triggerWakeStretch();
@@ -572,7 +638,7 @@
       posX = Math.max(activeMinX(), Math.min(activeMaxX(), posX));
       sendMove(posX, posY, true);
       rig.triggerLandSquish();
-      setLocomotion("sit");
+      setLocomotion("sit", 0, "perch");
       say(pick(lines().perch));
     } else if (posY < floorY - 4) {
       clearPerch(); fallVy = 0; setLocomotion("fall");
@@ -593,11 +659,12 @@
   });
 
   // ---- BehaviorController Action Callback ----
-  function handleAutonomousAction(action, { durationMs }) {
+  function handleAutonomousAction(action, opts = {}) {
+    const durationMs = opts.durationMs || 0;
     if (action === "double_blink") {
       rig.requestDoubleBlink();
     } else if (action === "sit_rest") {
-      // Try hopping onto a window ledge occasionally if available, otherwise sit smoothly in place
+      // Try hopping onto a window ledge occasionally if available, otherwise autonomous ground sit
       if (prefs.windowPerch && desktopWindows.length > 0 && performance.now() >= nextPerchTryAt && !perchedWin) {
         nextPerchTryAt = performance.now() + 60000 + Math.random() * 50000;
         const cands = desktopWindows.filter((w) => w.width >= 220 && w.y >= 150 && w.y < workArea.y + workArea.height - 90);
@@ -608,26 +675,32 @@
           posY = windowLedgeY(w);
           sendMove(posX, posY, true);
           rig.triggerLandSquish();
-          setLocomotion("sit");
+          setLocomotion("sit", 0, "perch");
           say(pick(lines().perch));
           return;
         }
       }
-      setLocomotion("sit");
+      setLocomotion("sit", 0, "autonomous");
     } else if (action === "stand_up") {
-      setLocomotion("idle");
+      // Smooth stand-up: locomotion -> idle eases rig.sitLinear from 1 -> 0 while any overlay runs in parallel
+      if (bc.locomotion === "sit" && !perchedWin) {
+        setLocomotion("idle");
+      }
     } else if (action === "walk") {
+      if (isDragging || bc.locomotion === "drag" || bc.locomotion === "fall" || bc.locomotion === "sleep") return;
       const lo = activeMinX(), hi = activeMaxX();
       facing = posX <= lo + 24 ? 1 : (posX >= hi - 24 ? -1 : (Math.random() < 0.5 ? 1 : -1));
       setLocomotion("walk", durationMs || 3800);
     }
   }
 
-  // ---- Stage 0 Perf Metrics & Decoupled Main Loop ----
-  let prevTick = performance.now();
+  // ---- 3-Layer Decoupled Main Loop (A: Behavior Decision, B: Physics/Anim Update, C: Canvas Draw) ----
+  let lastBehTime = 0;
+  let lastRigTime = 0;
   let lastRenderTime = 0;
   let lastHudTime = 0;
-  let statFrames = 0, statFps = 0, statMovePerSec = 0, statUpdMs = 0, statDrawMs = 0;
+  let statFrames = 0, statFps = 0, statMovePerSec = 0;
+  let statBehMs = 0, statUpdMs = 0, statDrawMs = 0;
   let statWindowStart = performance.now();
 
   function tick(now) {
@@ -642,8 +715,8 @@
         lastFrameTime = now;
       }
 
-      // Locomotion physics (walk / fall / auto-sleep)
-      if (bc.locomotion === "walk") {
+      // Locomotion movement (walk / fall / auto-sleep); drag strictly prevents autonomous walk from moving window
+      if (bc.locomotion === "walk" && !isDragging) {
         posX += facing * WALK_SPEED * rawDt;
         const lo = activeMinX(), hi = activeMaxX();
         if (posX <= lo) { posX = lo; facing = 1; }
@@ -652,7 +725,7 @@
         sendMove(posX, posY, false);
         if (now >= walkEndTime) {
           sendMove(posX, posY, true);
-          setLocomotion(perchedWin ? "sit" : "idle");
+          setLocomotion(perchedWin ? "sit" : "idle", 0, perchedWin ? "perch" : "none");
           if (!perchedWin) window.petAPI.savePos(Math.round(posX), Math.round(posY));
         }
       } else if (bc.locomotion === "idle" || bc.locomotion === "sit") {
@@ -679,7 +752,7 @@
           posY = windowLedgeY(hitWin); fallVy = 0;
           sendMove(posX, posY, true);
           rig.triggerLandSquish();
-          setLocomotion("sit");
+          setLocomotion("sit", 0, "perch");
         } else if (posY >= floorY) {
           clearPerch(); posY = floorY; fallVy = 0;
           sendMove(posX, posY, true);
@@ -691,59 +764,90 @@
         }
       }
 
-      // Smooth velocity estimate for spring physics
-      const rawVx = rawDt > 0.001 ? (posX - prevPosX) / rawDt : 0;
-      const rawVy = rawDt > 0.001 ? (posY - prevPosY) / rawDt : 0;
-      prevPosX = posX; prevPosY = posY;
-      const kv = 1 - Math.exp(-14 * rawDt);
-      smoothVx += (rawVx - smoothVx) * kv;
-      smoothVy += (rawVy - smoothVy) * kv;
-
       const talking = bubbleVisible && bubble.classList.contains("show");
-      const userActive = pointerDown || isDragging || (now - lastInteractionTime < 3000);
-
-      // Update BehaviorController
-      bc.update(rawDt, {
-        charId: character,
-        activityFreq: prefs.activityFreq,
-        quietMode: prefs.quietMode,
-        userActive,
-        perched: Boolean(perchedWin),
-        onAction: handleAutonomousAction,
-      });
-
-      // Fixed-timestep rig physics update (accumulator inside rig.update!)
-      const tUpd0 = performance.now();
-      if (animMode === "rig" && rig.isReady(character)) {
-        const look = computeLook();
-        const drowsy = (bc.locomotion === "idle" || bc.locomotion === "sit") && (now - lastInteractionTime > SLEEP_AFTER_MS - 10000);
-        rig.update(rawDt, {
-          locomotion: bc.locomotion,
-          overlay: bc.overlay,
-          overlayWeight: bc.overlayWeight,
-          behavior: bc.behavior,
-          behaviorMeta: bc.behaviorMeta,
-          facing,
-          vx: bc.locomotion === "walk" ? facing * WALK_SPEED : smoothVx,
-          vy: smoothVy,
-          talking,
-          lookX: look.x,
-          lookY: look.y,
-          cursorFresh: look.fresh,
-          gazeMode: prefs.gazeMode,
-          particlesEnabled: prefs.particles,
-          drowsy,
-        });
-      }
-      statUpdMs = statUpdMs * 0.9 + (performance.now() - tUpd0) * 0.1;
-
-      // Decoupled render cadence: active ~60fps, calm idle/sit ~24fps, sleep ~12fps
+      const deepSleep = bc.locomotion === "sleep" && rig.sleepLinear >= 1 && bc.overlay === "none";
       const isActive =
         bc.locomotion === "walk" || bc.locomotion === "drag" || bc.locomotion === "fall" ||
         bc.overlay !== "none" || talking || (now - lastCursorMoveTime < 1200) ||
-        rig.sitLinear > 0 && rig.sitLinear < 1 || rig.sleepLinear > 0 && rig.sleepLinear < 1;
-      const minFrameMs = bc.locomotion === "sleep" && rig.sleepLinear >= 1 ? 82 : (isActive ? 15 : 41);
+        (rig.sitLinear > 0 && rig.sitLinear < 1) || (rig.sleepLinear > 0 && rig.sleepLinear < 1);
 
+      // ---- Layer A: Behavior Decision ----
+      // Deep sleep: 0 Hz (stopped); active/overlay: 60 Hz; calm idle/sit: 10 Hz
+      behAccumDt += rawDt;
+      if (!deepSleep) {
+        const minBehMs = isActive ? 0 : 100;
+        if (now - lastBehTime >= minBehMs) {
+          lastBehTime = now;
+          const dtBeh = behAccumDt;
+          behAccumDt = 0;
+          const tBeh0 = performance.now();
+          const userActive = pointerDown || isDragging || (now - lastInteractionTime < 3000);
+          bc.update(dtBeh, {
+            charId: character,
+            activityFreq: prefs.activityFreq,
+            quietMode: prefs.quietMode,
+            userActive,
+            perched: Boolean(perchedWin),
+            onAction: handleAutonomousAction,
+          });
+          statBehMs = statBehMs * 0.9 + (performance.now() - tBeh0) * 0.1;
+        }
+      } else {
+        behAccumDt = 0;
+        statBehMs *= 0.9;
+      }
+
+      // ---- Layer B: Animation / Physics Update ----
+      // Deep sleep: 10 Hz lightweight sleep physics; calm idle/sit: 30 Hz; active: 60 Hz
+      rigAccumDt += rawDt;
+      const minRigMs = deepSleep ? 96 : (isActive ? 0 : 32);
+      if (now - lastRigTime >= minRigMs) {
+        lastRigTime = now;
+        const dtRig = rigAccumDt;
+        rigAccumDt = 0;
+
+        // Smooth velocity estimate for spring physics (skipped in deep sleep)
+        if (!deepSleep) {
+          const rawVx = dtRig > 0.001 ? (posX - prevPosX) / dtRig : 0;
+          const rawVy = dtRig > 0.001 ? (posY - prevPosY) / dtRig : 0;
+          prevPosX = posX; prevPosY = posY;
+          const kv = 1 - Math.exp(-14 * dtRig);
+          smoothVx += (rawVx - smoothVx) * kv;
+          smoothVy += (rawVy - smoothVy) * kv;
+        }
+
+        const tUpd0 = performance.now();
+        if (animMode === "rig" && rig.isReady(character)) {
+          if (deepSleep) {
+            rig.updateSleep(dtRig, { particlesEnabled: prefs.particles });
+          } else {
+            const look = computeLook();
+            const drowsy = (bc.locomotion === "idle" || bc.locomotion === "sit") && (now - lastInteractionTime > SLEEP_AFTER_MS - 10000);
+            rig.update(dtRig, {
+              locomotion: bc.locomotion,
+              overlay: bc.overlay,
+              overlayWeight: bc.overlayWeight,
+              behavior: bc.behavior,
+              behaviorMeta: bc.behaviorMeta,
+              facing,
+              vx: bc.locomotion === "walk" ? facing * WALK_SPEED : smoothVx,
+              vy: smoothVy,
+              talking,
+              lookX: look.x,
+              lookY: look.y,
+              cursorFresh: look.fresh,
+              gazeMode: prefs.gazeMode,
+              particlesEnabled: prefs.particles,
+              drowsy,
+            });
+          }
+        }
+        statUpdMs = statUpdMs * 0.9 + (performance.now() - tUpd0) * 0.1;
+      }
+
+      // ---- Layer C: Canvas Draw ----
+      // Deep sleep: ~10 fps; calm idle/sit: ~24 fps; active: ~60 fps
+      const minFrameMs = deepSleep ? 96 : (isActive ? 15 : 41);
       if (now - lastRenderTime >= minFrameMs) {
         lastRenderTime = now;
         const tDraw0 = performance.now();
@@ -767,16 +871,45 @@
       if (debugVisible && debugHud && now - lastHudTime >= 200) {
         lastHudTime = now;
         debugHud.textContent = [
-          "loco: " + bc.locomotion + " | ov: " + bc.overlay + "(" + bc.overlayPhase + ")",
+          "loco: " + bc.locomotion + (bc.locomotion === "sit" ? "(" + bc.sitSource + ")" : "") + " | ov: " + bc.overlay + "(" + bc.overlayPhase + ")",
           "beh: " + bc.behavior + " (" + bc.behaviorRemaining.toFixed(1) + "s)",
-          "fps: " + statFps + " | upd: " + statUpdMs.toFixed(2) + "ms | draw: " + statDrawMs.toFixed(2) + "ms",
-          "move/s: " + statMovePerSec + " | " + character + "/" + animMode,
+          "fps: " + statFps + " | beh: " + statBehMs.toFixed(3) + "ms | upd: " + statUpdMs.toFixed(3) + "ms | draw: " + statDrawMs.toFixed(2) + "ms",
+          "move/s: " + statMovePerSec + " | hitReads: " + hitTestReads + " | " + character + "/" + animMode,
           "rig:" + rig.loadStates.ziye[0] + "/" + rig.loadStates.baijing[0] + " cls:" + classicState.ziye[0] + "/" + classicState.baijing[0],
         ].join("\n");
       }
     }
 
-    requestAnimationFrame(tick);
+    scheduleNextTick(bc.locomotion === "sleep" && rig.sleepLinear >= 1 && bc.overlay === "none");
+  }
+
+  let sleepTickTimer = null;
+  let rafScheduled = false;
+  function scheduleNextTick(isDeepSleep) {
+    if (isDeepSleep) {
+      if (sleepTickTimer !== null) return;
+      sleepTickTimer = setTimeout(() => {
+        sleepTickTimer = null;
+        if (!rafScheduled) {
+          rafScheduled = true;
+          requestAnimationFrame((t) => { rafScheduled = false; tick(t); });
+        }
+      }, 92);
+    } else {
+      if (sleepTickTimer !== null) { clearTimeout(sleepTickTimer); sleepTickTimer = null; }
+      if (!rafScheduled) {
+        rafScheduled = true;
+        requestAnimationFrame((t) => { rafScheduled = false; tick(t); });
+      }
+    }
+  }
+  function wakeLoop() {
+    if (sleepTickTimer !== null) {
+      clearTimeout(sleepTickTimer);
+      sleepTickTimer = null;
+      resetFrameClock();
+      scheduleNextTick(false);
+    }
   }
 
   async function init() {
@@ -799,37 +932,60 @@
       prevPosX = posX; prevPosY = posY;
       lastSentX = Math.round(posX); lastSentY = Math.round(posY);
     }
+
     drawCurrentFrame();
-    prevTick = performance.now();
-    requestAnimationFrame(tick);
+    resetFrameClock();
+    scheduleNextTick(false);
+
     setTimeout(() => {
-      if (bc.locomotion !== "sleep") say(pick(lines()[periodOf(new Date().getHours())]));
+      if (bc.locomotion === "idle") say(pick(lines()[periodOf(new Date().getHours())]));
     }, 1500);
   }
 
-  // Test/verification hooks (used by xvfb acceptance suite)
+  // Test/verification hooks (used by xvfb acceptance suite & manual testing)
   window.__petDebug = {
     bc,
     rig,
     setLocomotion,
+    switchCharacter: (id) => applyCharacter(id),
+    clearPerch: () => { clearPerch(); },
+    triggerAutonomousSit: () => {
+      clearPerch();
+      bc.behavior = "sit_rest";
+      bc.behaviorRemaining = 9.0;
+      setLocomotion("sit", 0, "autonomous");
+    },
+    simulatePerchSit: () => {
+      perchedWinId = "mock-win-1";
+      perchedWin = { id: "mock-win-1", x: posX - 60, y: posY + WIN_H - FOOT_PAD, width: 420, height: 300 };
+      setLocomotion("sit", 0, "perch");
+    },
+    simulateUserPet: () => {
+      lastInteractionTime = performance.now();
+      bc.noteUserInteraction(handleAutonomousAction);
+      rig.triggerPetPulse(1);
+      bc.triggerOverlay("petting", 0.2, 1.5, 0.4);
+      say(pick(lines().petting));
+    },
+    resetHitTestCount: () => { hitTestReads = 0; invalidateHitCache(); },
     setState: (s, ms) => {
       if (["idle", "walk", "sit", "fall", "sleep", "drag"].includes(s)) setLocomotion(s, ms || 3000);
       else bc.triggerOverlay(s, 0.2, (ms || 1800) / 1000, 0.35);
     },
     triggerOverlay: (name, loopSec) => bc.triggerOverlay(name, 0.18, loopSec || 1.6, 0.38),
-    triggerPet: () => { bc.triggerOverlay("petting", 0.2, 1.5, 0.4); rig.triggerPetPulse(1); say(pick(lines().petting)); },
-    triggerCheekPoke: (s) => { bc.triggerOverlay("pout", 0.16, 1.8, 0.4); rig.triggerCheekPoke(s); say(pick(lines().pout)); },
-    triggerDance: () => { bc.triggerOverlay("dance", 0.2, 3.2, 0.45); rig.triggerDanceStart(); say(pick(lines().dance)); },
-    triggerWake: () => { setLocomotion(perchedWin ? "sit" : "idle"); bc.triggerOverlay("wake", 0.18, 1.0, 0.35, true); rig.triggerWakeStretch(); say(pick(lines().wake)); },
+    triggerPet: () => { bc.noteUserInteraction(handleAutonomousAction); bc.triggerOverlay("petting", 0.2, 1.5, 0.4); rig.triggerPetPulse(1); say(pick(lines().petting)); },
+    triggerCheekPoke: (s) => { bc.noteUserInteraction(handleAutonomousAction); bc.triggerOverlay("pout", 0.16, 1.8, 0.4); rig.triggerCheekPoke(s); say(pick(lines().pout)); },
+    triggerDance: () => { bc.noteUserInteraction(handleAutonomousAction); bc.triggerOverlay("dance", 0.2, 3.2, 0.45); rig.triggerDanceStart(); say(pick(lines().dance)); },
+    triggerWake: () => { setLocomotion(perchedWin ? "sit" : "idle", 0, perchedWin ? "perch" : "none"); bc.triggerOverlay("wake", 0.18, 1.0, 0.35, true); rig.triggerWakeStretch(); say(pick(lines().wake)); },
     getMetrics: () => ({
-      fps: statFps, updMs: +statUpdMs.toFixed(3), drawMs: +statDrawMs.toFixed(3),
-      movePerSec: statMovePerSec, locomotion: bc.locomotion, overlay: bc.overlay,
+      fps: statFps, behMs: +statBehMs.toFixed(4), updMs: +statUpdMs.toFixed(4), drawMs: +statDrawMs.toFixed(3),
+      movePerSec: statMovePerSec, hitTestReads,
+      locomotion: bc.locomotion, sitSource: bc.sitSource, overlay: bc.overlay,
       overlayPhase: bc.overlayPhase, behavior: bc.behavior,
       rigLoad: Object.assign({}, rig.loadStates), classicLoad: Object.assign({}, classicState),
       log: bc.log.slice(), perchedWinId, posX, posY, character, animMode, prefs: Object.assign({}, prefs),
     }),
     simulateIdleMinutes: (mins, charId) => {
-      // Fast deterministic simulation of BehaviorController over N minutes
       const sim = new window.BehaviorController();
       const dt = 0.25;
       const steps = Math.round((mins * 60) / dt);

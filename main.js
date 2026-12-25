@@ -531,6 +531,8 @@ function createWindow() {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
+      // Kept false because an always-on-top desktop pet is normally unfocused; Chromium backgroundThrottling
+      // would stall visible idle/walk animations. CPU is actively reduced by our 3-layer sleep/idle scheduler.
       backgroundThrottling: false,
     },
   });
@@ -571,6 +573,7 @@ ipcMain.handle("pet:get-prefs", () => ({
   windowPerch: settings.windowPerch,
 }));
 ipcMain.handle("pet:is-debug", () => process.env.PET_DEBUG === "1");
+ipcMain.handle("pet:get-app-metrics", () => app.getAppMetrics());
 ipcMain.on("pet:save-pos", (_e, pos) => {
   if (pos && typeof pos.x === "number" && typeof pos.y === "number") {
     settings.lastPos = { x: Math.round(pos.x), y: Math.round(pos.y) };
