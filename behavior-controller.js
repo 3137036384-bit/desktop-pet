@@ -1,4 +1,4 @@
-// Restrained autonomous BehaviorController + Locomotion/Overlay state machine (v2.2.1)
+// Restrained autonomous BehaviorController + Overlay Crossfade & Declarative Priority Rules (v2.2.2)
 (() => {
   const PERSONALITY = {
     ziye: {
@@ -15,16 +15,46 @@
 
   const FREQ_MULT = { low: 1.75, medium: 1.0, high: 0.6 };
 
-  // Overlay priorities (higher wins / can interrupt lower; single active overlay avoids parameter conflict)
-  const OVERLAY_PRIO = {
-    none: 0,
-    wake: 2,
-    happy: 3,
-    shy: 3,
-    pout: 4,
-    petting: 5,
-    dance: 6,
-    surprised: 7,
+  // Declarative action priority & interrupt rules (v2.2.2 Section 一.3)
+  // Priority tiers: drag (100) > physics (85) > user interaction (60) > sleep/wake (50) > autonomous (20) > plain expression (10)
+  const ACTION_RULES = {
+    // Highest: user drag
+    drag:       { tier: "drag",        priority: 100, interruptible: false, resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: false, returnState: "fall_or_idle" },
+    // Very high: physics & window-edge states
+    fall:       { tier: "physics",     priority: 85,  interruptible: true,  resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: false, returnState: "perch_or_idle" },
+    surprised:  { tier: "physics",     priority: 80,  interruptible: true,  resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: true,  returnState: "posture" },
+    // High: user active interactions
+    dance:      { tier: "interaction", priority: 66,  interruptible: true,  resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: true,  returnState: "posture" },
+    petting:    { tier: "interaction", priority: 62,  interruptible: true,  resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: true,  returnState: "posture" },
+    pout:       { tier: "interaction", priority: 60,  interruptible: true,  resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: true,  returnState: "posture" },
+    shy:        { tier: "interaction", priority: 58,  interruptible: true,  resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: true,  returnState: "posture" },
+    happy:      { tier: "interaction", priority: 56,  interruptible: true,  resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: true,  returnState: "posture" },
+    // Special: sleep & wake dedicated rules
+    sleep:      { tier: "sleep_wake",  priority: 50,  interruptible: true,  resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: false, returnState: "perch_or_idle" },
+    wake:       { tier: "sleep_wake",  priority: 52,  interruptible: true,  resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: true,  returnState: "posture" },
+    // Low: autonomous behaviors
+    walk:         { tier: "autonomous", priority: 22, interruptible: true,  resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: false, returnState: "idle" },
+    sit_rest:     { tier: "autonomous", priority: 20, interruptible: true,  resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: false, returnState: "idle" },
+    perch_rest:   { tier: "autonomous", priority: 24, interruptible: true,  resumeAfterInterrupt: true,  queueable: false, coPlayWithLocomotion: true,  returnState: "perch" },
+    short_doze:   { tier: "autonomous", priority: 18, interruptible: true,  resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: true,  returnState: "calm" },
+    zone_out:     { tier: "autonomous", priority: 16, interruptible: true,  resumeAfterInterrupt: true,  queueable: false, coPlayWithLocomotion: true,  returnState: "calm" },
+    look_edge:    { tier: "autonomous", priority: 16, interruptible: true,  resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: true,  returnState: "calm" },
+    head_tilt:    { tier: "autonomous", priority: 15, interruptible: true,  resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: true,  returnState: "calm" },
+    double_blink: { tier: "expression", priority: 10, interruptible: true,  resumeAfterInterrupt: false, queueable: true,  coPlayWithLocomotion: true,  returnState: "calm" },
+  };
+
+  // Explicit overlay transition table (v2.2.2 Section 一.1)
+  // mode: crossfade | fast_enter | immediate_yield | handoff | smooth_exit
+  const TRANSITION_TABLE = {
+    "happy->shy":       { mode: "crossfade",       exitSec: 0.34, enterSec: 0.30, allowOverride: true },
+    "happy->petting":   { mode: "crossfade",       exitSec: 0.30, enterSec: 0.26, allowOverride: true },
+    "shy->pout":        { mode: "crossfade",       exitSec: 0.30, enterSec: 0.26, allowOverride: true },
+    "petting->pout":    { mode: "crossfade",       exitSec: 0.28, enterSec: 0.24, allowOverride: true },
+    "none->surprised":  { mode: "fast_enter",      exitSec: 0.08, enterSec: 0.11, allowOverride: true },
+    "dance->surprised": { mode: "immediate_yield", exitSec: 0.14, enterSec: 0.12, allowOverride: true },
+    "petting->happy":   { mode: "handoff",         exitSec: 0.32, enterSec: 0.26, allowOverride: true },
+    "shy->happy":       { mode: "handoff",         exitSec: 0.30, enterSec: 0.26, allowOverride: true },
+    "surprised->none":  { mode: "smooth_exit",     exitSec: 0.36, enterSec: 0.00, allowOverride: true },
   };
 
   function easeInOut(t) {
@@ -32,26 +62,32 @@
     return x * x * (3 - 2 * x);
   }
 
+  function makeEmptySlot() {
+    return { name: "none", phase: "none", weight: 0, clock: 0, enter: 0.22, loop: 1.2, exit: 0.35, exitStartWeight: 1 };
+  }
+
   class BehaviorController {
     constructor() {
       // Orthogonal state dimensions
       this.locomotion = "idle";   // idle | walk | sit | fall | sleep | drag
       this.sitSource = "none";    // none | autonomous | perch | manual
-      this.overlay = "none";      // none | happy | shy | pout | surprised | petting | dance | wake
-      this.overlayPhase = "none"; // none | enter | loop | exit
-      this.overlayClock = 0;
-      this.overlayEnter = 0.22;
-      this.overlayLoop = 1.2;
-      this.overlayExit = 0.35;
-      this.overlayWeight = 0;
 
-      // Current lightweight autonomous behavior
+      // Separate current & pending overlay lifecycle (Enter / Loop / Exit / Blend)
+      this.overlayState = {
+        current: makeEmptySlot(),
+        pending: null,
+        mode: "none", // none | single | crossfade | handoff | immediate_yield | fast_enter | smooth_exit
+      };
+      this._lastOverlayTrigger = { name: "none", at: -999 };
+
+      // Current lightweight autonomous behavior + optional resumable perched rest
       this.behavior = "calm";
       this.behaviorRemaining = 0;
       this.behaviorTotal = 0;
       this.behaviorMeta = {};
+      this.pausedBehavior = null; // { name, remaining, total, meta } for resumeAfterInterrupt (e.g. perched rest)
       this.lastBehavior = null;
-      this.cooldowns = {}; // behaviorName -> expiresAtSec
+      this.cooldowns = {};
       this.clock = 0;
       this.nextDecisionAt = 11 + Math.random() * 10;
       this.lastUserInteractionAt = 0;
@@ -60,8 +96,39 @@
       this.log = [];
     }
 
+    // Backward-compatible getters for existing callers & debug HUD
+    get overlay() {
+      const s = this.overlayState;
+      if (s.pending && s.pending.name !== "none") return s.pending.name;
+      return s.current.name;
+    }
+    get overlayPhase() {
+      const s = this.overlayState;
+      if (s.pending && s.pending.name !== "none") return "blend:" + s.pending.phase;
+      return s.current.phase;
+    }
+    get overlayWeight() {
+      const s = this.overlayState;
+      if (s.pending && s.pending.name !== "none") return s.pending.weight;
+      return s.current.weight;
+    }
+
+    getActionRule(name) {
+      return ACTION_RULES[name] || { tier: "expression", priority: 10, interruptible: true, resumeAfterInterrupt: false, queueable: false, coPlayWithLocomotion: true, returnState: "calm" };
+    }
+
     getPersonality(charId) {
       return PERSONALITY[charId] || PERSONALITY.ziye;
+    }
+
+    // Returns smooth per-overlay weights for rig-engine.js crossfade & channel blending
+    getOverlayWeights() {
+      const w = { happy: 0, shy: 0, pout: 0, surprised: 0, petting: 0, dance: 0, wake: 0 };
+      const cur = this.overlayState.current;
+      const pen = this.overlayState.pending;
+      if (cur && cur.name !== "none" && cur.name in w) w[cur.name] = Math.max(w[cur.name], cur.weight);
+      if (pen && pen.name !== "none" && pen.name in w) w[pen.name] = Math.max(w[pen.name], pen.weight);
+      return w;
     }
 
     // Complete state cleanup for character switching (preserves perched window if any)
@@ -71,6 +138,7 @@
       this.behaviorRemaining = 0;
       this.behaviorTotal = 0;
       this.behaviorMeta = {};
+      this.pausedBehavior = null;
       this.lastBehavior = null;
       this.cooldowns = {};
       this.locomotion = perched ? "sit" : "idle";
@@ -80,13 +148,8 @@
     }
 
     // Explicit interrupt policy when user interacts (User > Autonomous)
-    // - autonomous ground sit_rest: cancel behavior & trigger smooth stand-up (overlay plays in parallel)
-    // - perched window sit: keep seated, cancel non-posture behavior timer only
-    // - autonomous walk: keep walking so overlay (e.g. happy) composes with walk; drag/fall/sleep cancels walk
-    // - subtle idle behaviors (zone_out/look_edge/head_tilt/short_doze/double_blink): cancel cleanly
     noteUserInteraction(onAction) {
       this.lastUserInteractionAt = this.clock;
-      // Grace period after user interaction so autonomous behaviors don't steal focus
       const graceUntil = this.clock + 14 + Math.random() * 8;
       if (this.nextDecisionAt < graceUntil) this.nextDecisionAt = graceUntil;
 
@@ -98,17 +161,28 @@
         this.behavior = "calm";
         this.behaviorRemaining = 0;
         this.behaviorMeta = {};
+        this.pausedBehavior = null;
         this.sitSource = "none";
         if (onAction) onAction("stand_up", { reason: "user_interaction" });
         return;
       }
 
       if (this.behavior === "walk" && this.locomotion === "walk") {
-        // Let normal click/pet overlay compose with walking instead of abruptly freezing walk
+        // Normal click/pet overlay composes with walking
         return;
       }
 
       if (this.behavior !== "calm" && this.behavior !== "sleep") {
+        const rule = this.getActionRule(this.behavior);
+        // If perched & resting (resumable), pause so pet can return to resting or idle after interaction ends
+        if (this.sitSource === "perch" && rule.resumeAfterInterrupt && this.behaviorRemaining > 1.2) {
+          this.pausedBehavior = {
+            name: this.behavior,
+            remaining: this.behaviorRemaining,
+            total: this.behaviorTotal,
+            meta: Object.assign({}, this.behaviorMeta),
+          };
+        }
         this.behavior = "calm";
         this.behaviorRemaining = 0;
         this.behaviorMeta = {};
@@ -126,17 +200,19 @@
       if (prev === next) return;
       this.locomotion = next;
 
-      // Drag / fall override walk & autonomous behaviors immediately
+      // Drag (100) / fall (85) override walk & autonomous behaviors immediately
       if (next === "drag" || next === "fall") {
         this.behavior = "calm";
         this.behaviorRemaining = 0;
         this.behaviorMeta = {};
-        this.triggerOverlay("surprised", 0.14, 99, 0.25, true);
+        this.pausedBehavior = null;
+        this.triggerOverlay("surprised", 0.11, 99, 0.36, true);
       } else if (next === "sleep") {
         this.clearOverlay(true);
         this.behavior = "sleep";
         this.behaviorRemaining = 0;
         this.behaviorMeta = {};
+        this.pausedBehavior = null;
       } else {
         if (prev === "sleep") {
           this.behavior = "calm";
@@ -149,71 +225,180 @@
       }
     }
 
-    triggerOverlay(name, enterSec = 0.22, loopSec = 1.4, exitSec = 0.38, force = false) {
-      if (!force && (this.locomotion === "sleep" || this.locomotion === "drag") && name !== "surprised" && name !== "wake") {
-        return false;
+    // Trigger overlay with explicit status result: started | continued | replaced | rejected | ignored
+    triggerOverlay(name, enterSec = 0.24, loopSec = 1.4, exitSec = 0.36, force = false) {
+      if (!name || name === "none") {
+        return { status: "ignored", accepted: false, name: "none", prev: this.overlay, mode: "none", reason: "empty" };
       }
-      const curPrio = this.overlayPhase === "exit" ? 0 : (OVERLAY_PRIO[this.overlay] || 0);
-      const newPrio = OVERLAY_PRIO[name] || 1;
-      if (!force && newPrio < curPrio && this.overlay !== name) return false;
 
-      if (this.overlay === name && (this.overlayPhase === "enter" || this.overlayPhase === "loop")) {
-        // Smoothly extend current overlay (e.g. continuous petting)
-        this.overlayPhase = "loop";
-        this.overlayClock = 0;
-        this.overlayLoop = loopSec;
-        return true;
+      // 1. Check locomotion priority gates (drag / sleep / fall)
+      if (!force) {
+        if (this.locomotion === "drag" && name !== "surprised") {
+          return { status: "rejected", accepted: false, name, prev: this.overlay, mode: "none", reason: "drag_priority" };
+        }
+        if (this.locomotion === "fall" && name !== "surprised") {
+          return { status: "rejected", accepted: false, name, prev: this.overlay, mode: "none", reason: "fall_priority" };
+        }
+        if (this.locomotion === "sleep" && name !== "wake") {
+          return { status: "rejected", accepted: false, name, prev: this.overlay, mode: "none", reason: "sleep_locked" };
+        }
       }
-      this.overlay = name;
-      this.overlayPhase = "enter";
-      this.overlayClock = 0;
-      this.overlayEnter = Math.max(0.05, enterSec);
-      this.overlayLoop = Math.max(0.05, loopSec);
-      this.overlayExit = Math.max(0.08, exitSec);
-      return true;
+
+      const s = this.overlayState;
+      const activeSlot = s.pending && s.pending.name !== "none" ? s.pending : s.current;
+      const prevName = activeSlot.name;
+      const prevPhase = activeSlot.phase;
+
+      // 2. Duplicate / continuation check for the same overlay
+      if (prevName === name && (prevPhase === "enter" || prevPhase === "loop")) {
+        if (!force && this.clock - this._lastOverlayTrigger.at < 0.08 && this._lastOverlayTrigger.name === name) {
+          return { status: "ignored", accepted: false, name, prev: prevName, mode: s.mode, reason: "duplicate_debounce" };
+        }
+        activeSlot.phase = "loop";
+        activeSlot.clock = 0;
+        activeSlot.loop = Math.max(0.05, loopSec);
+        this._lastOverlayTrigger = { name, at: this.clock };
+        return { status: "continued", accepted: true, name, prev: prevName, mode: s.mode };
+      }
+
+      // 3. Priority & transition-table check when another overlay is active
+      const transKey = prevName + "->" + name;
+      const trans = TRANSITION_TABLE[transKey] || null;
+      const curPrio = prevName === "none" || prevPhase === "exit" ? 0 : this.getActionRule(prevName).priority;
+      const newPrio = this.getActionRule(name).priority;
+
+      if (!force && prevName !== "none" && prevPhase !== "exit") {
+        const canHandoff = Boolean(trans && trans.allowOverride);
+        if (newPrio < curPrio && !canHandoff) {
+          return { status: "rejected", accepted: false, name, prev: prevName, mode: s.mode, reason: "lower_priority" };
+        }
+      }
+
+      // 4. Start new overlay OR begin controlled crossfade / handoff / immediate_yield blend
+      const finalEnter = Math.max(0.05, trans && trans.enterSec ? trans.enterSec : enterSec);
+      const finalLoop = Math.max(0.05, loopSec);
+      const finalExit = Math.max(0.08, exitSec);
+      this._lastOverlayTrigger = { name, at: this.clock };
+
+      if (prevName === "none" || activeSlot.weight <= 0.01) {
+        const mode = trans ? trans.mode : "single";
+        s.current = {
+          name, phase: "enter", weight: 0, clock: 0,
+          enter: finalEnter, loop: finalLoop, exit: finalExit, exitStartWeight: 1,
+        };
+        s.pending = null;
+        s.mode = mode;
+        return { status: "started", accepted: true, name, prev: "none", mode };
+      }
+
+      // If a pending overlay was already crossfading in, promote it to current before blending to the newest one
+      if (s.pending && s.pending.name !== "none") {
+        s.current = s.pending;
+        s.pending = null;
+      }
+
+      const blendMode = trans ? trans.mode : "crossfade";
+      const oldExitSec = Math.max(0.06, trans && trans.exitSec ? trans.exitSec : 0.28);
+      s.current.phase = "exit";
+      s.current.clock = 0;
+      s.current.exit = oldExitSec;
+      s.current.exitStartWeight = Math.max(0.05, s.current.weight);
+
+      s.pending = {
+        name, phase: "enter", weight: 0, clock: 0,
+        enter: finalEnter, loop: finalLoop, exit: finalExit, exitStartWeight: 1,
+      };
+      s.mode = blendMode;
+      return { status: "replaced", accepted: true, name, prev: prevName, mode: blendMode };
     }
 
     exitOverlayNow() {
-      if (this.overlay === "none" || this.overlayPhase === "exit") return;
-      this.overlayPhase = "exit";
-      this.overlayClock = 0;
+      const s = this.overlayState;
+      const target = s.pending && s.pending.name !== "none" ? s.pending : s.current;
+      if (!target || target.name === "none" || target.phase === "exit") return;
+      const trans = TRANSITION_TABLE[target.name + "->none"];
+      target.phase = "exit";
+      target.clock = 0;
+      target.exitStartWeight = Math.max(0.05, target.weight);
+      if (trans && trans.exitSec) {
+        target.exit = trans.exitSec;
+        s.mode = trans.mode;
+      }
     }
 
     clearOverlay(immediate = false) {
       if (immediate) {
-        this.overlay = "none";
-        this.overlayPhase = "none";
-        this.overlayWeight = 0;
-        this.overlayClock = 0;
+        this.overlayState.current = makeEmptySlot();
+        this.overlayState.pending = null;
+        this.overlayState.mode = "none";
       } else {
         this.exitOverlayNow();
       }
+    }
+
+    _advanceSlot(slot, dt) {
+      if (!slot || slot.name === "none") return false;
+      slot.clock += dt;
+      if (slot.phase === "enter") {
+        const p = Math.min(1, slot.clock / slot.enter);
+        slot.weight = easeInOut(p);
+        if (p >= 1) { slot.phase = "loop"; slot.clock = 0; slot.weight = 1; }
+      } else if (slot.phase === "loop") {
+        slot.weight = 1;
+        if (slot.clock >= slot.loop) {
+          slot.phase = "exit";
+          slot.clock = 0;
+          slot.exitStartWeight = 1;
+        }
+      } else if (slot.phase === "exit") {
+        const p = Math.min(1, slot.clock / slot.exit);
+        slot.weight = slot.exitStartWeight * (1 - easeInOut(p));
+        if (p >= 1) {
+          slot.name = "none";
+          slot.phase = "none";
+          slot.weight = 0;
+          slot.clock = 0;
+          return true; // finished
+        }
+      }
+      return false;
     }
 
     update(dt, ctx) {
       // ctx: { charId, activityFreq, quietMode, userActive, perched, onAction(action, meta) }
       this.clock += dt;
 
-      // 1. Advance overlay Enter -> Loop -> Exit with smooth easeInOut
-      if (this.overlay !== "none") {
-        this.overlayClock += dt;
-        if (this.overlayPhase === "enter") {
-          const p = Math.min(1, this.overlayClock / this.overlayEnter);
-          this.overlayWeight = easeInOut(p);
-          if (p >= 1) { this.overlayPhase = "loop"; this.overlayClock = 0; }
-        } else if (this.overlayPhase === "loop") {
-          this.overlayWeight = 1;
-          if (this.overlayClock >= this.overlayLoop) { this.overlayPhase = "exit"; this.overlayClock = 0; }
-        } else if (this.overlayPhase === "exit") {
-          const p = Math.min(1, this.overlayClock / this.overlayExit);
-          this.overlayWeight = 1 - easeInOut(p);
-          if (p >= 1) {
-            this.overlay = "none";
-            this.overlayPhase = "none";
-            this.overlayWeight = 0;
-            this.overlayClock = 0;
-          }
-        }
+      // 1. Advance current & pending overlay slots (Enter -> Loop -> Exit / Blend)
+      const s = this.overlayState;
+      const curFinished = this._advanceSlot(s.current, dt);
+      const penFinished = s.pending ? this._advanceSlot(s.pending, dt) : false;
+
+      if (curFinished && s.pending && s.pending.name !== "none") {
+        s.current = s.pending;
+        s.pending = null;
+        s.mode = "single";
+      } else if (penFinished) {
+        s.pending = null;
+        if (s.current.name === "none") s.mode = "none";
+      } else if (curFinished && !s.pending) {
+        s.mode = "none";
+      }
+
+      // If an overlay just finished and we had a resumable perched rest behavior, smoothly resume it
+      if (
+        s.current.name === "none" &&
+        !s.pending &&
+        this.pausedBehavior &&
+        this.sitSource === "perch" &&
+        this.locomotion === "sit" &&
+        !ctx.userActive
+      ) {
+        const p = this.pausedBehavior;
+        this.pausedBehavior = null;
+        this.behavior = p.name;
+        this.behaviorRemaining = p.remaining;
+        this.behaviorTotal = p.total;
+        this.behaviorMeta = p.meta;
       }
 
       // Sleep stops autonomous behavior selection completely
@@ -228,7 +413,6 @@
           const ended = this.behavior;
           this.behavior = "calm";
           this.behaviorMeta = {};
-          // Enforce quiet gap between autonomous behaviors so the pet isn't constantly fidgeting
           const quietGap = (9 + Math.random() * 8) * mult;
           if (this.nextDecisionAt < this.clock + quietGap) {
             this.nextDecisionAt = this.clock + quietGap;
@@ -258,7 +442,6 @@
       const [lo, hi] = pers.baseInterval;
       this.nextDecisionAt = this.clock + (lo + Math.random() * (hi - lo)) * mult;
 
-      // Filter eligible behaviors by cooldown, locomotion, quietMode, and no immediate repeat
       const eligible = [];
       for (const [name, baseW] of Object.entries(pers.weights)) {
         if ((this.cooldowns[name] || 0) > this.clock) continue;
@@ -268,7 +451,6 @@
       }
       if (!eligible.length) return;
 
-      // Avoid repeating the exact same behavior back-to-back when alternatives exist
       const pool = eligible.length > 1
         ? eligible.filter(([name]) => name !== this.lastBehavior)
         : eligible;
@@ -283,7 +465,6 @@
         if (roll <= 0) { chosen = name; break; }
       }
 
-      // Execute chosen restrained behavior + set long cooldowns for natural pacing
       let dur = 3.0;
       let cd = 30;
       const meta = {};
@@ -327,5 +508,7 @@
     }
   }
 
+  BehaviorController.ACTION_RULES = ACTION_RULES;
+  BehaviorController.TRANSITION_TABLE = TRANSITION_TABLE;
   window.BehaviorController = BehaviorController;
 })();

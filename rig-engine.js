@@ -3,6 +3,17 @@
   const FIXED_DT = 1 / 60;
   const SLEEP_DT = 1 / 20;
 
+  // Per-overlay parameter channel masks (v2.2.2): prevents parameter fighting when two overlays crossfade
+  const OVERLAY_CHANNELS = {
+    happy:     { headRot: 0.45, bodyTilt: 0.15, faceExpr: 1.0, arms: 0.25 },
+    shy:       { headRot: 0.85, bodyTilt: 0.20, faceExpr: 1.0, arms: 0.20 },
+    petting:   { headRot: 0.90, bodyTilt: 0.20, faceExpr: 1.0, arms: 0.20 },
+    pout:      { headRot: 0.85, bodyTilt: 0.25, faceExpr: 1.0, arms: 0.15 },
+    dance:     { headRot: 1.00, bodyTilt: 1.00, faceExpr: 0.9, arms: 1.00 },
+    surprised: { headRot: 0.95, bodyTilt: 0.80, faceExpr: 1.0, arms: 0.70 },
+    wake:      { headRot: 0.50, bodyTilt: 0.35, faceExpr: 0.8, arms: 0.90 },
+  };
+
   class Spring {
     constructor(stiffness = 120, damping = 12) {
       this.k = stiffness;
@@ -459,12 +470,20 @@
       this.sleepLinear = Math.max(0, Math.min(1, this.sleepLinear + sleepStep));
       this.sleepAmt = smoothstep(this.sleepLinear);
 
-      const kExpr = 1 - Math.exp(-11 * dt);
-      this.happyAmt = clamp01(this.happyAmt + (((ov === "happy" || ov === "dance") ? ovW : 0) - this.happyAmt) * kExpr);
-      this.surprisedAmt = clamp01(this.surprisedAmt + ((ov === "surprised" ? ovW : 0) - this.surprisedAmt) * kExpr);
-      this.shyAmt = clamp01(this.shyAmt + (((ov === "shy" || ov === "petting") ? ovW : 0) - this.shyAmt) * kExpr);
-      this.poutAmt = clamp01(this.poutAmt + ((ov === "pout" ? ovW : 0) - this.poutAmt) * kExpr);
-      this.danceAmt = clamp01(this.danceAmt + ((ov === "dance" ? ovW : 0) - this.danceAmt) * kExpr);
+      // Consume per-overlay crossfade weights (Enter/Loop/Exit/Blend) when provided; fallback to legacy single-overlay
+      const ow = opts.overlayWeights;
+      const tHappy = ow ? Math.max(ow.happy || 0, ow.dance || 0) : ((ov === "happy" || ov === "dance") ? ovW : 0);
+      const tSurp  = ow ? (ow.surprised || 0) : (ov === "surprised" ? ovW : 0);
+      const tShy   = ow ? Math.max(ow.shy || 0, ow.petting || 0) : ((ov === "shy" || ov === "petting") ? ovW : 0);
+      const tPout  = ow ? (ow.pout || 0) : (ov === "pout" ? ovW : 0);
+      const tDance = ow ? (ow.dance || 0) : (ov === "dance" ? ovW : 0);
+
+      const kExpr = 1 - Math.exp(-16 * dt);
+      this.happyAmt = clamp01(this.happyAmt + (tHappy - this.happyAmt) * kExpr);
+      this.surprisedAmt = clamp01(this.surprisedAmt + (tSurp - this.surprisedAmt) * kExpr);
+      this.shyAmt = clamp01(this.shyAmt + (tShy - this.shyAmt) * kExpr);
+      this.poutAmt = clamp01(this.poutAmt + (tPout - this.poutAmt) * kExpr);
+      this.danceAmt = clamp01(this.danceAmt + (tDance - this.danceAmt) * kExpr);
 
       const drowsyGoal = (opts.drowsy || behavior === "short_doze") && loco !== "sleep" ? 1 : 0;
       this.drowsyAmt = clamp01(this.drowsyAmt + (drowsyGoal - this.drowsyAmt) * (1 - Math.exp(-3.2 * dt)));
@@ -524,13 +543,13 @@
         this.walkPhase += (Math.round(this.walkPhase / Math.PI) * Math.PI - this.walkPhase) * Math.min(1, dt * 8);
       }
 
-      if (ov === "dance") {
+      if (this.danceAmt > 0.15) {
         this.dancePhase += dt * 5.2;
         this.danceNoteClock += dt;
         if (this.danceNoteClock >= 0.45) { this.danceNoteClock = 0; this._spawnNote(); }
       }
 
-      if ((ov === "petting" || ov === "shy") && this.particlesEnabled) {
+      if ((ov === "petting" || ov === "shy") && this.shyAmt > 0.35 && this.particlesEnabled) {
         this.petHeartClock += dt;
         if (this.petHeartClock >= 0.55) {
           this.petHeartClock = 0;
@@ -753,8 +772,14 @@
       const breathLift = -breath * (this.sleepAmt > 0.4 ? 2.2 : 1.6) - wakeStretch * 45;
 
       const walkBob = loco === "walk" ? -Math.abs(Math.sin(this.walkPhase)) * 5.0 : 0;
-      const danceBob = -this.danceAmt * Math.abs(Math.sin(this.dancePhase * 2)) * 10.5;
-      const danceSway = this.danceAmt * Math.sin(this.dancePhase) * 0.065;
+      // Normalize per-channel overlay authority (<= 1.0) so crossfading overlays never fight over bodyTilt or headRot
+      const bodyRawDance = this.danceAmt * OVERLAY_CHANNELS.dance.bodyTilt;
+      const bodyRawSurp  = this.surprisedAmt * OVERLAY_CHANNELS.surprised.bodyTilt;
+      const bodyScale = (bodyRawDance + bodyRawSurp) > 1 ? 1 / (bodyRawDance + bodyRawSurp) : 1;
+      const danceBodyW = bodyRawDance * bodyScale;
+
+      const danceBob = -danceBodyW * Math.abs(Math.sin(this.dancePhase * 2)) * 10.5;
+      const danceSway = danceBodyW * Math.sin(this.dancePhase) * 0.065;
       const sitSettle = this.sitAmt * 11.5;
       const sleepSettle = this.sleepAmt * 22.0;
 
@@ -781,15 +806,24 @@
 
       const idleHeadTilt = Math.sin(this.t * 0.95) * (this.sleepAmt > 0.5 ? 0.006 : 0.012);
       const talkNod = talking && this.sleepAmt < 0.3 ? Math.sin(this.t * 6.2) * 1.2 : 0;
-      const shyTilt = this.shyAmt * 0.095 * this.petTiltDir;
-      const poutTilt = this.poutAmt * -0.06 * (this.poutSide || 1);
+      // Normalize headRot channel across active overlays so shy/pout/happy/dance never fight at full weight
+      const hShy   = this.shyAmt * OVERLAY_CHANNELS.shy.headRot;
+      const hPout  = this.poutAmt * OVERLAY_CHANNELS.pout.headRot;
+      const hHappy = this.happyAmt * (1 - this.danceAmt) * OVERLAY_CHANNELS.happy.headRot;
+      const hDance = this.danceAmt * OVERLAY_CHANNELS.dance.headRot;
+      const hSurp  = this.surprisedAmt * OVERLAY_CHANNELS.surprised.headRot;
+      const hSum = hShy + hPout + hHappy + hDance + hSurp;
+      const hScale = hSum > 1 ? 1 / hSum : 1;
+
+      const shyTilt = (this.shyAmt * hScale) * 0.095 * this.petTiltDir;
+      const poutTilt = (this.poutAmt * hScale) * -0.06 * (this.poutSide || 1);
       const sleepHeadTilt = this.sleepAmt * (0.135 + breath * 0.02);
       const drowsyNod = this.drowsyAmt * 0.05;
       const headAngle =
         this.headLookX * 0.068 * (1 - this.sleepAmt) +
         idleHeadTilt + this.behaviorTilt + drowsyNod + shyTilt + poutTilt + sleepHeadTilt +
-        this.happyAmt * (1 - this.danceAmt) * Math.sin(this.t * 11) * 0.03 +
-        this.danceAmt * Math.sin(this.dancePhase) * 0.08;
+        (this.happyAmt * (1 - this.danceAmt) * hScale) * Math.sin(this.t * 11) * 0.03 +
+        (this.danceAmt * hScale) * Math.sin(this.dancePhase) * 0.08;
 
       const hx = this.headLookX * (1 - this.sleepAmt);
       const hy = this.headLookY * (1 - this.sleepAmt);
@@ -867,5 +901,6 @@
     }
   }
 
+  PetRig.OVERLAY_CHANNELS = OVERLAY_CHANNELS;
   window.PetRig = PetRig;
 })();

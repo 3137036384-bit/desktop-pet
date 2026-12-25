@@ -419,6 +419,92 @@
     return { x: ((clientX - rect.left) / rect.width) * canvas.width, y: ((clientY - rect.top) / rect.height) * canvas.height };
   }
 
+  // ---- Unified Interaction Feedback Entry (v2.2.2 Section 一.2) ----
+  // Ensures overlay, particles, bubble and sound hook always stay 100% consistent:
+  // - started / replaced -> trigger bound effect + bubble + sound hook
+  // - continued          -> only tactile petPulse for "petting" (with bubble cooldown); no duplicate burst/bubble for others
+  // - rejected / ignored -> NO bound effect, NO bubble, NO sound
+  const feedbackStats = { started: 0, continued: 0, replaced: 0, rejected: 0, ignored: 0, effectsFired: 0, bubblesFired: 0 };
+
+  function playInteractionEffect(type, options = {}) {
+    feedbackStats.effectsFired++;
+    if (type === "petting") {
+      rig.triggerPetPulse(options.dir !== undefined ? options.dir : 1);
+    } else if (type === "pout") {
+      rig.triggerCheekPoke(options.side !== undefined ? options.side : -1);
+    } else if (type === "happy") {
+      const scale = options.scale !== undefined ? options.scale : bc.getPersonality(character).happyScale;
+      rig.triggerHappyBurst(scale);
+    } else if (type === "dance") {
+      rig.triggerDanceStart();
+    } else if (type === "wake") {
+      rig.triggerWakeStretch();
+    }
+  }
+
+  function showInteractionBubble(type, options = {}) {
+    if (options.silent) return;
+    const now = performance.now();
+    if (type === "petting") {
+      if (!options.forceBubble && now - lastPetLineAt <= 4200) return;
+      lastPetLineAt = now;
+      say(options.text || pick(lines().petting));
+      feedbackStats.bubblesFired++;
+      return;
+    }
+    const text = options.text || (
+      type === "pout" ? pick(lines().pout) :
+      type === "dance" ? pick(lines().dance) :
+      type === "wake" ? pick(lines().wake) :
+      type === "happy" ? pick(lines().click) : null
+    );
+    if (text) {
+      say(text);
+      feedbackStats.bubblesFired++;
+    }
+  }
+
+  function playInteractionSound(_type, _options = {}) {
+    // Sound disabled by default per user plan; single hook prevents duplicate triggers if enabled later
+  }
+
+  function handleInteractionFeedback(type, options = {}) {
+    const timing = {
+      petting: [0.22, 1.35, 0.45],
+      shy:     [0.26, 1.50, 0.40],
+      pout:    [0.18, 1.85, 0.40],
+      happy:   [0.20, 1.25, 0.38],
+      dance:   [0.20, 3.20, 0.45],
+      wake:    [0.18, 1.00, 0.35],
+      surprised: [0.11, 1.00, 0.36],
+    }[type] || [0.22, 1.40, 0.38];
+
+    const enterSec = options.enterSec !== undefined ? options.enterSec : timing[0];
+    const loopSec  = options.loopSec  !== undefined ? options.loopSec  : timing[1];
+    const exitSec  = options.exitSec  !== undefined ? options.exitSec  : timing[2];
+    const force    = Boolean(options.force);
+
+    const result = bc.triggerOverlay(type, enterSec, loopSec, exitSec, force);
+    if (result.status in feedbackStats) feedbackStats[result.status]++;
+
+    if (!result.accepted) {
+      return result;
+    }
+
+    if (result.status === "started" || result.status === "replaced") {
+      playInteractionEffect(type, options);
+      showInteractionBubble(type, options);
+      playInteractionSound(type, options);
+    } else if (result.status === "continued") {
+      // Only petting continues tactile head-rub pulse & cooled-down line; other actions do not duplicate bursts/bubbles
+      if (type === "petting") {
+        playInteractionEffect(type, options);
+        showInteractionBubble(type, options);
+      }
+    }
+    return result;
+  }
+
   // ---- Interactions (overlay sits orthogonally on top of locomotion; autonomous ground sit smoothly stands up!) ----
   window.addEventListener("mousemove", (e) => {
     if (isDragging || pointerDown) return;
@@ -441,9 +527,7 @@
         if (headRubDist >= 38 || now - headHoverStart >= 600) {
           lastInteractionTime = now;
           bc.noteUserInteraction(handleAutonomousAction);
-          rig.triggerPetPulse(dir);
-          bc.triggerOverlay("petting", 0.22, 1.35, 0.45);
-          if (now - lastPetLineAt > 4200) { lastPetLineAt = now; say(pick(lines().petting)); }
+          handleInteractionFeedback("petting", { dir });
           headRubDist = 0;
         }
       } else {
@@ -490,9 +574,7 @@
     if (bc.locomotion === "sleep") {
       if (clickDebounceTimer) { clearTimeout(clickDebounceTimer); clickDebounceTimer = null; }
       setLocomotion(perchedWin ? "sit" : "idle", 0, perchedWin ? "perch" : "none");
-      bc.triggerOverlay("wake", 0.18, 1.0, 0.35, true);
-      rig.triggerWakeStretch();
-      say(pick(lines().wake));
+      handleInteractionFeedback("wake", { force: true });
       return;
     }
 
@@ -505,23 +587,16 @@
       clearTimeout(clickDebounceTimer);
       clickDebounceTimer = null;
       // Double-click -> dance (composes with idle or perched sit)
-      bc.triggerOverlay("dance", 0.2, 3.2, 0.45);
-      rig.triggerDanceStart();
-      say(pick(lines().dance));
+      handleInteractionFeedback("dance");
     } else {
       pendingClickZone = zone;
       clickDebounceTimer = setTimeout(() => {
         clickDebounceTimer = null;
         if (pendingClickZone === "cheek_l" || pendingClickZone === "cheek_r") {
           const side = pendingClickZone === "cheek_l" ? -1 : 1;
-          bc.triggerOverlay("pout", 0.16, 1.85, 0.4);
-          rig.triggerCheekPoke(side);
-          say(pick(lines().pout));
+          handleInteractionFeedback("pout", { side });
         } else {
-          const scale = bc.getPersonality(character).happyScale;
-          bc.triggerOverlay("happy", 0.18, 1.25, 0.38);
-          rig.triggerHappyBurst(scale);
-          say(pick(lines().click));
+          handleInteractionFeedback("happy");
         }
       }, 230);
     }
@@ -548,8 +623,7 @@
       rig.triggerWakeStretch();
     }
     if (bc.locomotion !== "drag" && bc.locomotion !== "fall") {
-      bc.triggerOverlay("happy", 0.18, 1.5, 0.4);
-      rig.triggerHappyBurst(bc.getPersonality(character).happyScale);
+      handleInteractionFeedback("happy", { loopSec: 1.5, exitSec: 0.4, silent: true });
     }
   }
 
@@ -604,9 +678,7 @@
       bc.noteUserInteraction(handleAutonomousAction);
       setLocomotion(perchedWin ? "sit" : "idle", 0, perchedWin ? "perch" : "none");
       if (wasSleeping) {
-        bc.triggerOverlay("wake", 0.18, 1.0, 0.35, true);
-        rig.triggerWakeStretch();
-        say(pick(lines().wake));
+        handleInteractionFeedback("wake", { force: true });
       }
     }
   });
@@ -827,6 +899,7 @@
               locomotion: bc.locomotion,
               overlay: bc.overlay,
               overlayWeight: bc.overlayWeight,
+              overlayWeights: bc.getOverlayWeights(),
               behavior: bc.behavior,
               behaviorMeta: bc.behaviorMeta,
               facing,
@@ -871,7 +944,7 @@
       if (debugVisible && debugHud && now - lastHudTime >= 200) {
         lastHudTime = now;
         debugHud.textContent = [
-          "loco: " + bc.locomotion + (bc.locomotion === "sit" ? "(" + bc.sitSource + ")" : "") + " | ov: " + bc.overlay + "(" + bc.overlayPhase + ")",
+          "loco: " + bc.locomotion + (bc.locomotion === "sit" ? "(" + bc.sitSource + ")" : "") + " | ov: " + bc.overlayState.current.name + "(" + bc.overlayState.current.weight.toFixed(2) + ")" + (bc.overlayState.pending ? " -> " + bc.overlayState.pending.name + "(" + bc.overlayState.pending.weight.toFixed(2) + ")" : ""),
           "beh: " + bc.behavior + " (" + bc.behaviorRemaining.toFixed(1) + "s)",
           "fps: " + statFps + " | beh: " + statBehMs.toFixed(3) + "ms | upd: " + statUpdMs.toFixed(3) + "ms | draw: " + statDrawMs.toFixed(2) + "ms",
           "move/s: " + statMovePerSec + " | hitReads: " + hitTestReads + " | " + character + "/" + animMode,
@@ -960,12 +1033,12 @@
       perchedWin = { id: "mock-win-1", x: posX - 60, y: posY + WIN_H - FOOT_PAD, width: 420, height: 300 };
       setLocomotion("sit", 0, "perch");
     },
+    handleInteractionFeedback,
+    feedbackStats,
     simulateUserPet: () => {
       lastInteractionTime = performance.now();
       bc.noteUserInteraction(handleAutonomousAction);
-      rig.triggerPetPulse(1);
-      bc.triggerOverlay("petting", 0.2, 1.5, 0.4);
-      say(pick(lines().petting));
+      return handleInteractionFeedback("petting", { dir: 1, loopSec: 1.5, exitSec: 0.4 });
     },
     resetHitTestCount: () => { hitTestReads = 0; invalidateHitCache(); },
     setState: (s, ms) => {
@@ -973,10 +1046,10 @@
       else bc.triggerOverlay(s, 0.2, (ms || 1800) / 1000, 0.35);
     },
     triggerOverlay: (name, loopSec) => bc.triggerOverlay(name, 0.18, loopSec || 1.6, 0.38),
-    triggerPet: () => { bc.noteUserInteraction(handleAutonomousAction); bc.triggerOverlay("petting", 0.2, 1.5, 0.4); rig.triggerPetPulse(1); say(pick(lines().petting)); },
-    triggerCheekPoke: (s) => { bc.noteUserInteraction(handleAutonomousAction); bc.triggerOverlay("pout", 0.16, 1.8, 0.4); rig.triggerCheekPoke(s); say(pick(lines().pout)); },
-    triggerDance: () => { bc.noteUserInteraction(handleAutonomousAction); bc.triggerOverlay("dance", 0.2, 3.2, 0.45); rig.triggerDanceStart(); say(pick(lines().dance)); },
-    triggerWake: () => { setLocomotion(perchedWin ? "sit" : "idle", 0, perchedWin ? "perch" : "none"); bc.triggerOverlay("wake", 0.18, 1.0, 0.35, true); rig.triggerWakeStretch(); say(pick(lines().wake)); },
+    triggerPet: () => { bc.noteUserInteraction(handleAutonomousAction); return handleInteractionFeedback("petting", { dir: 1, loopSec: 1.5, exitSec: 0.4 }); },
+    triggerCheekPoke: (s) => { bc.noteUserInteraction(handleAutonomousAction); return handleInteractionFeedback("pout", { side: s, loopSec: 1.8, exitSec: 0.4 }); },
+    triggerDance: () => { bc.noteUserInteraction(handleAutonomousAction); return handleInteractionFeedback("dance", { loopSec: 3.2, exitSec: 0.45 }); },
+    triggerWake: () => { setLocomotion(perchedWin ? "sit" : "idle", 0, perchedWin ? "perch" : "none"); return handleInteractionFeedback("wake", { force: true }); },
     getMetrics: () => ({
       fps: statFps, behMs: +statBehMs.toFixed(4), updMs: +statUpdMs.toFixed(4), drawMs: +statDrawMs.toFixed(3),
       movePerSec: statMovePerSec, hitTestReads,

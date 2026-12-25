@@ -41,6 +41,7 @@ jobs:
             "settings-preload.js",
             "package.json",
             "测试记录_v2.2.1.md",
+            "测试记录_v2.2.2.md",
             "assets/icon.png",
             "assets/rig/ziye/rig.json",
             "assets/rig/baijing/rig.json",
@@ -62,7 +63,7 @@ jobs:
           if (Test-Path "out/DesktopPet-win32-x64/resources/app.asar") {
             throw "Expected --no-asar packaging so helper scripts stay on disk"
           }
-          Write-Host "Packaged app contains required v2.2.1 files."
+          Write-Host "Packaged app contains required v2.2.2 files."
 
       - name: Keep only zh-CN and en-US locales
         shell: pwsh
@@ -87,12 +88,12 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.2.1
-          name: 桌面宠物 v2.2.1
+          tag_name: v2.2.2
+          name: 桌面宠物 v2.2.2
           body: |
-            ## 桌面宠物 v2.2.1
+            ## 桌面宠物 v2.2.2
 
-            Q版桌面宠物 Windows 版本。本版修复状态一致性问题，加入三层调度、角色切换清理和命中检测缓存。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
+            Q版桌面宠物 Windows 版本。本版优化表情交叉过渡、统一互动反馈，并加入声明式动作优先级规则。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
 
             ### 使用步骤
             1. 下载 DesktopPet-Windows.zip
@@ -102,10 +103,10 @@ jobs:
             5. 退出：在桌宠或系统托盘图标上点右键，选择「退出桌面宠物」
 
             ### 本版更新
-            - 修复自主坐下后互动会卡住坐姿的问题；窗边坐姿互动时仍保持坐姿
-            - 三层调度：待机与睡眠时降低行为、物理和绘制频率
-            - 快速切换角色时清理旧状态、粒子和异步加载
-            - 鼠标命中检测加入缓存，减少重复像素读取
+            - 表情切换改为旧动作淡出、新动作淡入的交叉过渡
+            - 摸头、戳脸、点击、跳舞和唤醒走统一反馈入口；被拒绝的动作不再误发粒子或气泡
+            - 声明式优先级：拖拽最高，用户互动优先于自主行为
+            - 窗边休息被摸头后会自然恢复休息
           files: DesktopPet-Windows.zip
           make_latest: true
           overwrite_files: true
