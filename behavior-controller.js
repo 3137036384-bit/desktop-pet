@@ -1,4 +1,5 @@
 // Restrained autonomous BehaviorController + Overlay Crossfade & Declarative Priority Rules (v2.2.2)
+// v2.2.3: explicit quiet-mode rules, injectable seeded RNG (mulberry32), debug-only decision log
 (() => {
   const PERSONALITY = {
     ziye: {
@@ -57,6 +58,42 @@
     "surprised->none":  { mode: "smooth_exit",     exitSec: 0.36, enterSec: 0.00, allowOverride: true },
   };
 
+  // ---- Reproducible randomness (v2.2.3 Section 二.2) ----
+  // mulberry32 PRNG. createRandom(seed) -> () => [0,1). Accepts numbers or strings (hashed).
+  function hashSeed(seed) {
+    if (typeof seed === "number" && Number.isFinite(seed)) return seed >>> 0;
+    const str = String(seed);
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function createRandom(seed) {
+    if (seed === undefined || seed === null || seed === "") return Math.random;
+    let a = hashSeed(seed);
+    const fn = function mulberry32() {
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    fn.seeded = true;
+    fn.seed = seed;
+    return fn;
+  }
+
+  // Quiet mode rules (v2.2.3 Section 二.1): explicit allow/deny lists instead of lower probability.
+  const QUIET_RULES = {
+    blockedBehaviors: ["walk", "sit_rest", "look_edge", "head_tilt", "short_doze"],
+    allowedBehaviors: ["double_blink", "zone_out"], // subtle idle life only
+    blockedProactive: ["perch_climb", "random_talk", "random_bubble", "startup_greeting"],
+    kept: ["blink", "gaze_wander", "hair_skirt_motion", "pet", "click", "poke", "drag", "user_reminders", "menu_say"],
+    rampSec: 60, // after turning quiet off, autonomous activity ramps back over ~60 s
+  };
+
   function easeInOut(t) {
     const x = Math.max(0, Math.min(1, t));
     return x * x * (3 - 2 * x);
@@ -67,7 +104,18 @@
   }
 
   class BehaviorController {
-    constructor() {
+    // options: { rng, seed, debug }
+    constructor(options = {}) {
+      this.rng = typeof options.rng === "function" ? options.rng : createRandom(options.seed);
+      this.seed = options.seed !== undefined ? options.seed : (this.rng && this.rng.seeded ? this.rng.seed : null);
+      this.debugEnabled = Boolean(options.debug);
+      this.decisionLog = [];
+      this.lastDecision = null;
+
+      // Quiet mode state: quietMode flag, finishing current walk/sit, ramp-back after turning off
+      this.quietMode = false;
+      this.quietFinishing = false;
+      this.quietRampStart = -1e9;
       // Orthogonal state dimensions
       this.locomotion = "idle";   // idle | walk | sit | fall | sleep | drag
       this.sitSource = "none";    // none | autonomous | perch | manual
@@ -89,7 +137,7 @@
       this.lastBehavior = null;
       this.cooldowns = {};
       this.clock = 0;
-      this.nextDecisionAt = 11 + Math.random() * 10;
+      this.nextDecisionAt = 11 + this.rng() * 10;
       this.lastUserInteractionAt = 0;
 
       // History log (capped to 120 entries, zero memory leak)
@@ -131,6 +179,78 @@
       return w;
     }
 
+    random() { return this.rng(); }
+
+    setRng(rng, seed) {
+      this.rng = typeof rng === "function" ? rng : createRandom(seed);
+      this.seed = seed !== undefined ? seed : null;
+    }
+
+    setDebug(enabled) {
+      this.debugEnabled = Boolean(enabled);
+      if (!this.debugEnabled) { this.decisionLog = []; this.lastDecision = null; }
+    }
+
+    // ---- Quiet mode (explicit rules) ----
+    setQuietMode(on) {
+      on = Boolean(on);
+      if (on === this.quietMode) return { changed: false, quietMode: this.quietMode };
+      this.quietMode = on;
+      if (on) {
+        this.quietRampStart = -1e9;
+        const walking = this.locomotion === "walk" || this.behavior === "walk";
+        const sitting = this.locomotion === "sit" && this.sitSource === "autonomous";
+        // Do not cut the current walk / autonomous sit: let it finish naturally, then quiet idle
+        this.quietFinishing = walking || sitting;
+        this.pausedBehavior = null;
+      } else {
+        this.quietFinishing = false;
+        // Gradual ramp back: wait a little, then scale activity up over QUIET_RULES.rampSec
+        this.quietRampStart = this.clock;
+        const resumeAt = this.clock + 6 + this.rng() * 6;
+        if (this.nextDecisionAt < resumeAt) this.nextDecisionAt = resumeAt;
+      }
+      if (this.debugEnabled) {
+        this._logDecision({ kind: "quiet_mode", on, finishing: this.quietFinishing, locomotion: this.locomotion, behavior: this.behavior });
+      }
+      return { changed: true, quietMode: on, finishing: this.quietFinishing };
+    }
+
+    // 0..1 ramp factor for autonomous activity (1 = normal)
+    getQuietRamp() {
+      if (this.quietMode) return 0;
+      const t = this.clock - this.quietRampStart;
+      if (t >= QUIET_RULES.rampSec) return 1;
+      return Math.max(0.05, t / QUIET_RULES.rampSec);
+    }
+
+    isQuietSettled() {
+      return this.quietMode && !this.quietFinishing;
+    }
+
+    // Gate for renderer-side proactive actions (perch climb, random bubbles, startup greeting)
+    allowsProactive(kind) {
+      if (!this.quietMode) return true;
+      return !QUIET_RULES.blockedProactive.includes(kind) && kind !== "walk" && kind !== "sit_rest";
+    }
+
+    getQuietState() {
+      return {
+        quietMode: this.quietMode,
+        finishing: this.quietFinishing,
+        ramp: +this.getQuietRamp().toFixed(2),
+        phase: this.quietMode ? (this.quietFinishing ? "finishing" : "quiet") : (this.getQuietRamp() < 1 ? "ramping" : "normal"),
+      };
+    }
+
+    _logDecision(entry) {
+      if (!this.debugEnabled) return;
+      entry.t = Math.round(this.clock * 10) / 10;
+      this.decisionLog.push(entry);
+      if (this.decisionLog.length > 60) this.decisionLog.shift();
+      if (entry.kind !== "quiet_mode") this.lastDecision = entry;
+    }
+
     // Complete state cleanup for character switching (preserves perched window if any)
     resetForCharacterSwitch(charId, perched = false) {
       this.clearOverlay(true);
@@ -143,14 +263,15 @@
       this.cooldowns = {};
       this.locomotion = perched ? "sit" : "idle";
       this.sitSource = perched ? "perch" : "none";
+      this.quietFinishing = false;
       const [lo, hi] = this.getPersonality(charId).baseInterval;
-      this.nextDecisionAt = this.clock + lo * 0.7 + Math.random() * (hi - lo) * 0.6;
+      this.nextDecisionAt = this.clock + lo * 0.7 + this.rng() * (hi - lo) * 0.6;
     }
 
     // Explicit interrupt policy when user interacts (User > Autonomous)
     noteUserInteraction(onAction) {
       this.lastUserInteractionAt = this.clock;
-      const graceUntil = this.clock + 14 + Math.random() * 8;
+      const graceUntil = this.clock + 14 + this.rng() * 8;
       if (this.nextDecisionAt < graceUntil) this.nextDecisionAt = graceUntil;
 
       const wasAutonomousSit =
@@ -401,6 +522,15 @@
         this.behaviorMeta = p.meta;
       }
 
+      // Quiet-mode bookkeeping runs even while asleep (sleep can start right after a walk ends)
+      if (ctx.quietMode !== undefined && Boolean(ctx.quietMode) !== this.quietMode) {
+        this.setQuietMode(ctx.quietMode);
+      }
+      if (this.quietMode && this.quietFinishing && this.locomotion !== "walk" && this.behavior !== "walk" &&
+          !(this.locomotion === "sit" && this.sitSource === "autonomous") && this.behavior !== "sit_rest") {
+        this.quietFinishing = false;
+      }
+
       // Sleep stops autonomous behavior selection completely
       if (this.locomotion === "sleep") return;
 
@@ -413,13 +543,16 @@
           const ended = this.behavior;
           this.behavior = "calm";
           this.behaviorMeta = {};
-          const quietGap = (9 + Math.random() * 8) * mult;
+          const quietGap = (9 + this.rng() * 8) * mult;
           if (this.nextDecisionAt < this.clock + quietGap) {
             this.nextDecisionAt = this.clock + quietGap;
           }
           if (ended === "sit_rest" && this.locomotion === "sit" && this.sitSource === "autonomous" && !ctx.perched && ctx.onAction) {
             this.sitSource = "none";
             ctx.onAction("stand_up", { reason: "timer_end" });
+          }
+          if (this.quietMode && this.quietFinishing && (ended === "sit_rest" || ended === "walk")) {
+            this.quietFinishing = false;
           }
         }
       }
@@ -440,57 +573,87 @@
 
       const pers = this.getPersonality(ctx.charId);
       const [lo, hi] = pers.baseInterval;
-      this.nextDecisionAt = this.clock + (lo + Math.random() * (hi - lo)) * mult;
+      const ramp = this.getQuietRamp();
+      // Ramp-back after quiet mode: decisions are spaced further apart at first
+      const rampStretch = ramp < 1 ? 1 + (1 - ramp) * 1.5 : 1;
+      this.nextDecisionAt = this.clock + (lo + this.rng() * (hi - lo)) * mult * rampStretch;
 
+      const quietSettled = this.isQuietSettled();
+      const dbg = this.debugEnabled;
+      const cand = dbg ? [] : null;
       const eligible = [];
       for (const [name, baseW] of Object.entries(pers.weights)) {
-        if ((this.cooldowns[name] || 0) > this.clock) continue;
-        if (ctx.quietMode && (name === "walk" || name === "sit_rest")) continue;
-        if (this.locomotion === "sit" && name === "sit_rest") continue;
-        eligible.push([name, baseW]);
+        const cdLeft = Math.max(0, (this.cooldowns[name] || 0) - this.clock);
+        let reason = null;
+        if (quietSettled && !QUIET_RULES.allowedBehaviors.includes(name)) reason = "quiet_mode";
+        else if (this.quietMode && QUIET_RULES.blockedBehaviors.includes(name)) reason = "quiet_mode";
+        else if (cdLeft > 0) reason = "cooldown";
+        else if (this.locomotion === "sit" && name === "sit_rest") reason = "already_sitting";
+        let w = baseW;
+        // Ramp-back: large proactive moves (walk / sit) come back more slowly than small idle motions
+        if (!reason && ramp < 1 && (name === "walk" || name === "sit_rest")) w = baseW * ramp * ramp;
+        if (dbg) cand.push({ name, baseWeight: baseW, weight: +w.toFixed(3), cooldownLeft: +cdLeft.toFixed(1), eligible: !reason, reason: reason || null });
+        if (!reason) eligible.push([name, w]);
       }
-      if (!eligible.length) return;
+      if (!eligible.length) {
+        if (dbg) this._logDecision({ kind: "decision", candidates: cand, picked: null, reason: quietSettled ? "quiet_mode_idle" : "no_eligible_candidate", ramp: +ramp.toFixed(2) });
+        return;
+      }
 
-      const pool = eligible.length > 1
-        ? eligible.filter(([name]) => name !== this.lastBehavior)
-        : eligible;
+      let pool = eligible;
+      if (eligible.length > 1) {
+        pool = eligible.filter(([name]) => name !== this.lastBehavior);
+        if (dbg && pool.length !== eligible.length) {
+          const c = cand.find((x) => x.name === this.lastBehavior);
+          if (c) { c.eligible = false; c.reason = "repeat_of_last"; }
+        }
+      }
       let totalW = 0;
       for (const [, w] of pool) totalW += w;
       if (totalW <= 0) return;
 
-      let roll = Math.random() * totalW;
+      let roll = this.rng() * totalW;
+      const rollValue = roll;
       let chosen = pool[0][0];
       for (const [name, w] of pool) {
         roll -= w;
         if (roll <= 0) { chosen = name; break; }
       }
 
+      if (dbg) {
+        for (const c of cand) {
+          if (c.name === chosen) c.reason = "picked";
+          else if (c.eligible && !c.reason) c.reason = "lost_weighted_roll";
+        }
+        this._logDecision({ kind: "decision", candidates: cand, totalWeight: +totalW.toFixed(3), roll: +rollValue.toFixed(3), picked: chosen, ramp: +ramp.toFixed(2), quiet: this.getQuietState().phase });
+      }
+
       let dur = 3.0;
       let cd = 30;
       const meta = {};
       if (chosen === "zone_out") {
-        dur = 4.5 + Math.random() * 4.0;
+        dur = 4.5 + this.rng() * 4.0;
         cd = 34;
       } else if (chosen === "look_edge") {
-        dur = 2.8 + Math.random() * 2.4;
+        dur = 2.8 + this.rng() * 2.4;
         cd = 28;
-        meta.dirX = Math.random() < 0.5 ? -0.75 : 0.75;
-        meta.dirY = (Math.random() - 0.5) * 0.30;
+        meta.dirX = this.rng() < 0.5 ? -0.75 : 0.75;
+        meta.dirY = (this.rng() - 0.5) * 0.30;
       } else if (chosen === "head_tilt") {
-        dur = 2.8 + Math.random() * 2.2;
+        dur = 2.8 + this.rng() * 2.2;
         cd = 38;
-        meta.tilt = (Math.random() < 0.5 ? -1 : 1) * (0.044 + Math.random() * 0.024);
+        meta.tilt = (this.rng() < 0.5 ? -1 : 1) * (0.044 + this.rng() * 0.024);
       } else if (chosen === "double_blink") {
         dur = 1.0;
         cd = 45;
       } else if (chosen === "short_doze") {
-        dur = 4.2 + Math.random() * 3.0;
+        dur = 4.2 + this.rng() * 3.0;
         cd = 65;
       } else if (chosen === "sit_rest") {
-        dur = 7.5 + Math.random() * 6.0;
+        dur = 7.5 + this.rng() * 6.0;
         cd = 65;
       } else if (chosen === "walk") {
-        dur = 3.0 + Math.random() * 3.8;
+        dur = 3.0 + this.rng() * 3.8;
         cd = 45 * mult;
       }
 
@@ -510,5 +673,9 @@
 
   BehaviorController.ACTION_RULES = ACTION_RULES;
   BehaviorController.TRANSITION_TABLE = TRANSITION_TABLE;
-  window.BehaviorController = BehaviorController;
+  BehaviorController.createRandom = createRandom;
+  BehaviorController.QUIET_RULES = QUIET_RULES;
+  const root = typeof window !== "undefined" ? window : globalThis;
+  root.BehaviorController = BehaviorController;
+  if (typeof module !== "undefined" && module.exports) module.exports = BehaviorController;
 })();

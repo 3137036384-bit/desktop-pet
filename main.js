@@ -44,7 +44,7 @@ const DEFAULTS = {
   windowPerch: true, // 爬窗口
   activityFreq: "medium", // low | medium | high
   gazeMode: "mouse", // mouse | wander | rest
-  quietMode: false, // 安静模式：暂停自主移动，保留点击和摸头互动
+  quietMode: false, // 安静模式：不自主散步/坐下/说话/随机气泡，保留眨眼、视线、互动与用户设置的提醒
   particles: true, // 粒子效果开关
   lastPos: null, // { x, y } 记住上次窗口位置
   hourlyChime: true,
@@ -413,7 +413,7 @@ function buildContextMenu() {
         },
         { type: "separator" },
         {
-          label: "安静模式（暂停自主移动）",
+          label: "安静模式（不主动散步、坐下或说话）",
           type: "checkbox",
           checked: settings.quietMode,
           click: (item) => updateSetting("quietMode", item.checked),
@@ -573,6 +573,12 @@ ipcMain.handle("pet:get-prefs", () => ({
   windowPerch: settings.windowPerch,
 }));
 ipcMain.handle("pet:is-debug", () => process.env.PET_DEBUG === "1");
+// v2.2.3: debug-only seed for reproducible autonomous behavior (PET_DEBUG=1 + PET_SEED=<seed>)
+ipcMain.handle("pet:debug-info", () => {
+  const debug = process.env.PET_DEBUG === "1";
+  const seed = debug && process.env.PET_SEED !== undefined && process.env.PET_SEED !== "" ? String(process.env.PET_SEED) : null;
+  return { debug, seed };
+});
 ipcMain.handle("pet:get-app-metrics", () => app.getAppMetrics());
 ipcMain.on("pet:save-pos", (_e, pos) => {
   if (pos && typeof pos.x === "number" && typeof pos.y === "number") {

@@ -21,8 +21,11 @@ jobs:
         with:
           node-version: 20
 
+      - name: Run unit tests
+        run: npm test
+
       - name: Package Windows app
-        run: npx --yes @electron/packager@18 . DesktopPet --platform=win32 --arch=x64 --no-asar --icon=icon.ico --out=out --overwrite --ignore="^/out" --ignore="^/.github" --electron-version=33.4.11
+        run: npx --yes @electron/packager@18 . DesktopPet --platform=win32 --arch=x64 --no-asar --icon=icon.ico --out=out --overwrite --ignore="^/out" --ignore="^/.github" --ignore="^/test" --electron-version=33.4.11
 
       - name: Verify packaged app files
         shell: pwsh
@@ -32,6 +35,7 @@ jobs:
             "main.js",
             "preload.js",
             "renderer.js",
+            "runtime-guards.js",
             "behavior-controller.js",
             "rig-engine.js",
             "win-windows.js",
@@ -42,6 +46,8 @@ jobs:
             "package.json",
             "测试记录_v2.2.1.md",
             "测试记录_v2.2.2.md",
+            "测试记录_v2.2.3.md",
+            "手动实机检查清单_v2.2.3.md",
             "assets/icon.png",
             "assets/rig/ziye/rig.json",
             "assets/rig/baijing/rig.json",
@@ -56,6 +62,9 @@ jobs:
               throw "Missing packaged file: $rel"
             }
           }
+          if (Test-Path (Join-Path $app "test")) {
+            throw "test/ directory must not be packaged"
+          }
           $ziye = @(Get-ChildItem -Path (Join-Path $app "assets/rig/ziye") -File)
           $baijing = @(Get-ChildItem -Path (Join-Path $app "assets/rig/baijing") -File)
           if ($ziye.Count -lt 28) { throw "Incomplete ziye rig assets: $($ziye.Count)" }
@@ -63,7 +72,7 @@ jobs:
           if (Test-Path "out/DesktopPet-win32-x64/resources/app.asar") {
             throw "Expected --no-asar packaging so helper scripts stay on disk"
           }
-          Write-Host "Packaged app contains required v2.2.2 files."
+          Write-Host "Packaged app contains required v2.2.3 files and excludes test/."
 
       - name: Keep only zh-CN and en-US locales
         shell: pwsh
@@ -88,12 +97,12 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.2.2
-          name: 桌面宠物 v2.2.2
+          tag_name: v2.2.3
+          name: 桌面宠物 v2.2.3
           body: |
-            ## 桌面宠物 v2.2.2
+            ## 桌面宠物 v2.2.3
 
-            Q版桌面宠物 Windows 版本。本版优化表情交叉过渡、统一互动反馈，并加入声明式动作优先级规则。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
+            Q版桌面宠物 Windows 版本。本版完善安静模式规则、加入可复现随机数和运行时保护，并附带自动化测试。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
 
             ### 使用步骤
             1. 下载 DesktopPet-Windows.zip
@@ -103,10 +112,10 @@ jobs:
             5. 退出：在桌宠或系统托盘图标上点右键，选择「退出桌面宠物」
 
             ### 本版更新
-            - 表情切换改为旧动作淡出、新动作淡入的交叉过渡
-            - 摸头、戳脸、点击、跳舞和唤醒走统一反馈入口；被拒绝的动作不再误发粒子或气泡
-            - 声明式优先级：拖拽最高，用户互动优先于自主行为
-            - 窗边休息被摸头后会自然恢复休息
+            - 安静模式：暂停走动、坐下等自主行为，仍保留点击、摸头和戳脸
+            - 关闭安静模式后，自主行为会逐渐恢复
+            - 行为随机数可复现，便于回归测试
+            - 新增 runtime-guards.js，约束帧间隔、睡眠降频和角色切换
           files: DesktopPet-Windows.zip
           make_latest: true
           overwrite_files: true

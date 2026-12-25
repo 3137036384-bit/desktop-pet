@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld("petAPI", {
   onPrefsChanged: (cb) => ipcRenderer.on("pet:prefs-changed", (_e, p) => cb(p)),
   savePos: (x, y) => ipcRenderer.send("pet:save-pos", { x, y }),
   isDebug: () => ipcRenderer.invoke("pet:is-debug"),
+  getDebugInfo: () => ipcRenderer.invoke("pet:debug-info"),
   getAppMetrics: () => ipcRenderer.invoke("pet:get-app-metrics"),
   onSetCharacter: (cb) => ipcRenderer.on("pet:set-character", (_e, id) => cb(id)),
   getBoundsAndWorkArea: () => ipcRenderer.invoke("pet:get-bounds-and-workarea"),

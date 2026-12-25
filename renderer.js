@@ -144,8 +144,11 @@
   const sprites = {};       // charId -> { idle: [], walk: [], ... }
   const classicState = { ziye: "unloaded", baijing: "unloaded" };
   const classicPending = {};
+  const RT = window.PetRuntime;
   const rig = new window.PetRig();
+  // v2.2.3: RNG / debug seed are configured in init() (debug mode + PET_SEED); normal runs stay random.
   const bc = new window.BehaviorController();
+  let debugSeedInfo = { debug: false, seed: null, seeded: false };
 
   async function loadClassicCharacter(cid) {
     if (classicState[cid] === "ready") return true;
@@ -190,6 +193,7 @@
   let animMode = "rig";
   let loaded = false;
   let charSwitchToken = 0;
+  const switchGate = RT.createSwitchGate("ziye");
 
   async function ensureCharacterAssets(cid, mode) {
     if (mode === "rig") {
@@ -315,17 +319,19 @@
   // Character switch with full state cleanup & race-free monotonic token
   async function applyCharacter(id) {
     if (!CHARACTERS[id]) id = "ziye";
-    const token = ++charSwitchToken;
+    const token = switchGate.begin();
+    charSwitchToken = token;
 
     // Load new character assets first while keeping current character visible (no blank flash!)
     await ensureCharacterAssets(id, animMode);
-    if (token !== charSwitchToken) return; // superseded by a newer rapid switch
+    if (!switchGate.isCurrent(token)) return; // superseded by a newer rapid switch
 
     const wasSleeping = bc.locomotion === "sleep";
     if (clickDebounceTimer) { clearTimeout(clickDebounceTimer); clickDebounceTimer = null; }
     headHoverStart = 0; headRubDist = 0; lastHeadX = null;
     walkEndTime = 0;
 
+    if (!switchGate.commit(token, id)) return;
     character = id;
     FRAME_COUNTS = CHARACTERS[id].counts;
     FRAME_MS = CHARACTERS[id].ms;
@@ -487,21 +493,10 @@
     const result = bc.triggerOverlay(type, enterSec, loopSec, exitSec, force);
     if (result.status in feedbackStats) feedbackStats[result.status]++;
 
-    if (!result.accepted) {
-      return result;
-    }
-
-    if (result.status === "started" || result.status === "replaced") {
-      playInteractionEffect(type, options);
-      showInteractionBubble(type, options);
-      playInteractionSound(type, options);
-    } else if (result.status === "continued") {
-      // Only petting continues tactile head-rub pulse & cooled-down line; other actions do not duplicate bursts/bubbles
-      if (type === "petting") {
-        playInteractionEffect(type, options);
-        showInteractionBubble(type, options);
-      }
-    }
+    const fx = RT.interactionSideEffects(result, type);
+    if (fx.effect) playInteractionEffect(type, options);
+    if (fx.bubble) showInteractionBubble(type, options);
+    if (fx.sound) playInteractionSound(type, options);
     return result;
   }
 
@@ -640,7 +635,8 @@
     if (!p) return;
     prefs = Object.assign(prefs, p);
     if (!prefs.windowPerch && perchedWin) { clearPerch(); fallVy = 0; setLocomotion("fall"); }
-    if (prefs.quietMode && bc.locomotion === "walk") { setLocomotion(perchedWin ? "sit" : "idle", 0, perchedWin ? "perch" : "none"); }
+    // v2.2.3: quiet mode no longer cuts a walk short; the current walk / sit finishes naturally.
+    if (Boolean(prefs.quietMode) !== bc.quietMode) bc.setQuietMode(prefs.quietMode);
   });
   window.petAPI.onSetWindowPerch((v) => {
     prefs.windowPerch = Boolean(v);
@@ -686,6 +682,7 @@
     if (!info) return;
     if (info.kind === "random") {
       if (bc.locomotion === "sleep" || bc.locomotion === "drag" || bc.locomotion === "fall") return;
+      if (prefs.quietMode || !bc.allowsProactive("random_talk")) return; // quiet mode: no autonomous chatter
       say(pick(lines().idle));
       return;
     }
@@ -737,7 +734,7 @@
       rig.requestDoubleBlink();
     } else if (action === "sit_rest") {
       // Try hopping onto a window ledge occasionally if available, otherwise autonomous ground sit
-      if (prefs.windowPerch && desktopWindows.length > 0 && performance.now() >= nextPerchTryAt && !perchedWin) {
+      if (prefs.windowPerch && !prefs.quietMode && bc.allowsProactive("perch_climb") && desktopWindows.length > 0 && performance.now() >= nextPerchTryAt && !perchedWin) {
         nextPerchTryAt = performance.now() + 60000 + Math.random() * 50000;
         const cands = desktopWindows.filter((w) => w.width >= 220 && w.y >= 150 && w.y < workArea.y + workArea.height - 90);
         if (cands.length > 0) {
@@ -776,7 +773,7 @@
   let statWindowStart = performance.now();
 
   function tick(now) {
-    const rawDt = Math.max(0, Math.min(0.1, (now - prevTick) / 1000));
+    const rawDt = RT.computeFrameDt(now, prevTick, 0.1);
     prevTick = now;
 
     if (loaded) {
@@ -842,12 +839,13 @@
         bc.locomotion === "walk" || bc.locomotion === "drag" || bc.locomotion === "fall" ||
         bc.overlay !== "none" || talking || (now - lastCursorMoveTime < 1200) ||
         (rig.sitLinear > 0 && rig.sitLinear < 1) || (rig.sleepLinear > 0 && rig.sleepLinear < 1);
+      const rates = RT.ratesForState({ deepSleep, isActive });
 
       // ---- Layer A: Behavior Decision ----
       // Deep sleep: 0 Hz (stopped); active/overlay: 60 Hz; calm idle/sit: 10 Hz
       behAccumDt += rawDt;
       if (!deepSleep) {
-        const minBehMs = isActive ? 0 : 100;
+        const minBehMs = rates.behaviorMs;
         if (now - lastBehTime >= minBehMs) {
           lastBehTime = now;
           const dtBeh = behAccumDt;
@@ -872,7 +870,7 @@
       // ---- Layer B: Animation / Physics Update ----
       // Deep sleep: 10 Hz lightweight sleep physics; calm idle/sit: 30 Hz; active: 60 Hz
       rigAccumDt += rawDt;
-      const minRigMs = deepSleep ? 96 : (isActive ? 0 : 32);
+      const minRigMs = rates.rigMs;
       if (now - lastRigTime >= minRigMs) {
         lastRigTime = now;
         const dtRig = rigAccumDt;
@@ -920,7 +918,7 @@
 
       // ---- Layer C: Canvas Draw ----
       // Deep sleep: ~10 fps; calm idle/sit: ~24 fps; active: ~60 fps
-      const minFrameMs = deepSleep ? 96 : (isActive ? 15 : 41);
+      const minFrameMs = rates.frameMs;
       if (now - lastRenderTime >= minFrameMs) {
         lastRenderTime = now;
         const tDraw0 = performance.now();
@@ -949,6 +947,8 @@
           "fps: " + statFps + " | beh: " + statBehMs.toFixed(3) + "ms | upd: " + statUpdMs.toFixed(3) + "ms | draw: " + statDrawMs.toFixed(2) + "ms",
           "move/s: " + statMovePerSec + " | hitReads: " + hitTestReads + " | " + character + "/" + animMode,
           "rig:" + rig.loadStates.ziye[0] + "/" + rig.loadStates.baijing[0] + " cls:" + classicState.ziye[0] + "/" + classicState.baijing[0],
+          "seed: " + (debugSeedInfo.seeded ? debugSeedInfo.seed : "random") + " | quiet: " + bc.getQuietState().phase + " (ramp " + bc.getQuietState().ramp + ")",
+          "decide: " + formatLastDecision(),
         ].join("\n");
       }
     }
@@ -990,11 +990,24 @@
       window.petAPI.getCharacter(),
       window.petAPI.getAnimMode(),
       window.petAPI.getPrefs(),
-      window.petAPI.isDebug(),
+      window.petAPI.getDebugInfo ? window.petAPI.getDebugInfo() : window.petAPI.isDebug(),
     ]);
+    const dbgInfo = (isDbg && typeof isDbg === "object") ? isDbg : { debug: Boolean(isDbg), seed: null };
+    const isDebugMode = Boolean(dbgInfo.debug);
+    // v2.2.3: seeded RNG only in debug mode with PET_SEED; otherwise Math.random
+    if (isDebugMode) {
+      bc.setDebug(true);
+      if (dbgInfo.seed !== null && dbgInfo.seed !== undefined && dbgInfo.seed !== "") {
+        bc.setRng(window.BehaviorController.createRandom(dbgInfo.seed), dbgInfo.seed);
+        debugSeedInfo = { debug: true, seed: String(dbgInfo.seed), seeded: true };
+      } else {
+        debugSeedInfo = { debug: true, seed: null, seeded: false };
+      }
+    }
     animMode = savedMode === "classic" ? "classic" : "rig";
     if (savedPrefs) prefs = Object.assign(prefs, savedPrefs);
-    if (isDbg && debugHud) { debugVisible = true; debugHud.style.display = "block"; }
+    if (prefs.quietMode) bc.setQuietMode(true);
+    if (isDebugMode && debugHud) { debugVisible = true; debugHud.style.display = "block"; }
 
     // Lazy load ONLY current character + current mode!
     await applyCharacter(savedChar);
@@ -1011,14 +1024,25 @@
     scheduleNextTick(false);
 
     setTimeout(() => {
-      if (bc.locomotion === "idle") say(pick(lines()[periodOf(new Date().getHours())]));
+      if (bc.locomotion === "idle" && !prefs.quietMode && bc.allowsProactive("startup_greeting")) say(pick(lines()[periodOf(new Date().getHours())]));
     }, 1500);
+  }
+
+  function formatLastDecision() {
+    const d = bc.lastDecision;
+    if (!d) return "-";
+    if (!d.picked) return "none (" + d.reason + ")";
+    const others = (d.candidates || []).filter((c) => c.name !== d.picked).map((c) => c.name + ":" + c.reason + (c.cooldownLeft > 0 ? "(" + c.cooldownLeft + "s)" : "") + " w" + c.weight);
+    return d.picked + " | " + others.join(", ");
   }
 
   // Test/verification hooks (used by xvfb acceptance suite & manual testing)
   window.__petDebug = {
     bc,
     rig,
+    getDebugSeedInfo: () => Object.assign({}, debugSeedInfo),
+    getDecisionLog: () => bc.decisionLog.slice(),
+    setQuietMode: (on) => { prefs.quietMode = Boolean(on); return bc.setQuietMode(on); },
     setLocomotion,
     switchCharacter: (id) => applyCharacter(id),
     clearPerch: () => { clearPerch(); },
@@ -1059,7 +1083,7 @@
       log: bc.log.slice(), perchedWinId, posX, posY, character, animMode, prefs: Object.assign({}, prefs),
     }),
     simulateIdleMinutes: (mins, charId) => {
-      const sim = new window.BehaviorController();
+      const sim = new window.BehaviorController(debugSeedInfo.seeded ? { seed: debugSeedInfo.seed } : {});
       const dt = 0.25;
       const steps = Math.round((mins * 60) / dt);
       for (let i = 0; i < steps; i++) {

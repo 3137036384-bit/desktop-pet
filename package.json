@@ -1,9 +1,20 @@
 {
   "name": "gothic-chibi-desktop-pet",
   "productName": "桌面宠物",
-  "version": "2.2.2",
+  "version": "2.2.3",
   "description": "可爱的哥特风Q版桌面宠物",
   "main": "main.js",
   "author": "小克",
-  "license": "MIT"
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test \"test/**/*.test.js\"",
+    "start": "electron ."
+  },
+  "build": {
+    "files": [
+      "**/*",
+      "!test/**",
+      "!**/测试记录_*"
+    ]
+  }
 }
