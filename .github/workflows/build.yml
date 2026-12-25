@@ -32,12 +32,15 @@ jobs:
             "main.js",
             "preload.js",
             "renderer.js",
+            "rig-engine.js",
             "index.html",
             "settings.html",
             "settings.js",
             "settings-preload.js",
             "package.json",
-            "assets/icon.png"
+            "assets/icon.png",
+            "assets/rig/ziye/rig.json",
+            "assets/rig/baijing/rig.json"
           )
           foreach ($rel in $required) {
             $path = Join-Path $app $rel
@@ -45,7 +48,11 @@ jobs:
               throw "Missing packaged file: $rel"
             }
           }
-          Write-Host "Packaged app contains required v1.2 files."
+          $ziye = @(Get-ChildItem -Path (Join-Path $app "assets/rig/ziye") -File)
+          $baijing = @(Get-ChildItem -Path (Join-Path $app "assets/rig/baijing") -File)
+          if ($ziye.Count -lt 26) { throw "Incomplete ziye rig assets: $($ziye.Count)" }
+          if ($baijing.Count -lt 25) { throw "Incomplete baijing rig assets: $($baijing.Count)" }
+          Write-Host "Packaged app contains required v2.0 files, including rig assets."
 
       - name: Keep only zh-CN and en-US locales
         shell: pwsh
@@ -70,12 +77,12 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.2
-          name: 桌面宠物 v1.2
+          tag_name: v2.0
+          name: 桌面宠物 v2.0
           body: |
-            ## 桌面宠物 v1.2
+            ## 桌面宠物 v2.0
 
-            Q版桌面宠物 Windows 版本。本版新增说话气泡、整点报时、喝水提醒、学习提醒和提醒设置窗口。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
+            Q版桌面宠物 Windows 版本。本版新增类 Live2D 分层动画：呼吸、眨眼、眼神跟随鼠标、头发与裙摆物理飘动、说话动嘴。下载后即可使用，无需安装 Python、Node.js 或其他运行环境。
 
             ### 使用步骤
             1. 下载 DesktopPet-Windows.zip
@@ -85,10 +92,9 @@ jobs:
             5. 退出：在桌宠或系统托盘图标上点右键，选择「退出桌面宠物」
 
             ### 本版更新
-            - 说话气泡：点击、打招呼、叫醒、整点报时和提醒时会说话
-            - 整点报时、喝水提醒、学习提醒（可在右键「提醒设置」中开关）
-            - 「设置学习时间…」打开设置窗口，可添加多个学习时间
-            - 仍可切换「紫夜」和「白鲸」
+            - 默认使用「高级动画（分层）」：紫夜与白鲸升级为分层骨骼与物理动画
+            - 右键菜单「动画模式」可切换回「经典帧动画」
+            - 仍支持说话气泡、整点报时、喝水提醒、学习提醒，以及「紫夜」/「白鲸」切换
           files: DesktopPet-Windows.zip
           make_latest: true
           overwrite_files: true

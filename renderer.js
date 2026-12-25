@@ -191,6 +191,15 @@
 
   const sprites = {};
   let loaded = false;
+  let animMode = "rig";
+  const rig = new window.PetRig();
+  let lastCursorMoveTime = 0;
+  let cursorScreen = null; // { x, y }
+  let prevPosX = 0;
+  let prevPosY = 0;
+  let smoothVx = 0;
+  let smoothVy = 0;
+  let lastRenderTime = 0;
 
   // Pet state machine
   let state = "idle"; // idle | walk | sleep | click | drag | fall
@@ -279,19 +288,48 @@
     }
   }
 
-  function drawCurrentFrame() {
+  function computeLook() {
+    const src = window.__petTestCursor || cursorScreen;
+    if (!src) return { x: 0, y: 0 };
+    const headX = posX + SIDE + PET * 0.5;
+    const headY = posY + (376 - PET) + PET * 0.34;
+    const dx = src.x - headX;
+    const dy = src.y - headY;
+    return {
+      x: Math.tanh(dx / 240),
+      y: Math.tanh(dy / 220),
+    };
+  }
+
+  function drawCurrentFrame(nowMs) {
     if (!loaded) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    if (animMode === "rig" && rig.loaded && state !== "sleep") {
+      rig.render(ctx, canvas.width, canvas.height, character, {
+        state,
+        facing,
+        talking: bubbleVisible && bubble.classList.contains("show"),
+      });
+      return;
+    }
+
     const animKey = state === "fall" ? "drag" : state;
     const set = sprites[character] || sprites.ziye;
     const seq = set[animKey] || set.idle;
     const img = seq[frameIndex % seq.length];
     if (!img) return;
 
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.save();
     if (state === "walk" && facing === -1) {
       ctx.translate(canvas.width, 0);
       ctx.scale(-1, 1);
+    }
+    if (state === "sleep" && animMode === "rig") {
+      const b = Math.sin((nowMs || performance.now()) * 0.0018);
+      ctx.translate(canvas.width * 0.5, canvas.height * 0.92);
+      ctx.scale(1 - b * 0.008, 1 + b * 0.015);
+      ctx.translate(-canvas.width * 0.5, -canvas.height * 0.92);
     }
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
     ctx.restore();
@@ -367,7 +405,8 @@
     } else {
       // Short click reaction!
       const wasSleeping = state === "sleep";
-      setState("click", 1300);
+      setState("click", 1500);
+      rig.triggerHappyBurst();
       say(wasSleeping ? pick(lines().wake) : pick(lines().click));
     }
   }
@@ -385,11 +424,24 @@
   // Wake her up (if sleeping) and play the happy reaction.
   function wakeAndReact(durationMs) {
     lastInteractionTime = performance.now();
-    if (state !== "drag" && state !== "fall") setState("click", durationMs || 1800);
+    if (state !== "drag" && state !== "fall") { setState("click", durationMs || 1800); rig.triggerHappyBurst(); }
   }
 
   // Main process events
   window.petAPI.onSetCharacter((id) => applyCharacter(id));
+  window.petAPI.onSetAnimMode((m) => {
+    animMode = m === "classic" ? "classic" : "rig";
+    console.log("ANIM_MODE:" + animMode);
+  });
+  window.petAPI.onCursor((info) => {
+    if (!info) return;
+    cursorScreen = { x: info.x, y: info.y };
+    if (state === "drag") {
+      posX = info.winX;
+      posY = info.winY;
+    }
+    lastCursorMoveTime = performance.now();
+  });
 
   window.petAPI.onSetSleep((shouldSleep) => {
     if (shouldSleep) {
@@ -448,6 +500,8 @@
       posY = info.floorY;
       workArea = info.workArea;
       floorY = info.floorY;
+      prevPosX = posX;
+      prevPosY = posY;
     }
     if (state === "fall" || state === "drag") {
       setState("idle", 3000);
@@ -500,13 +554,45 @@
           posY = floorY;
           fallVy = 0;
           window.petAPI.move(posX, posY);
+          rig.triggerLandSquish();
           setState("idle", 2200);
         } else {
           window.petAPI.move(posX, posY);
         }
       }
 
-      drawCurrentFrame();
+      const rawVx = dt > 0.001 ? (posX - prevPosX) / dt : 0;
+      const rawVy = dt > 0.001 ? (posY - prevPosY) / dt : 0;
+      prevPosX = posX;
+      prevPosY = posY;
+      const kv = 1 - Math.exp(-14 * dt);
+      smoothVx += (rawVx - smoothVx) * kv;
+      smoothVy += (rawVy - smoothVy) * kv;
+
+      const talking = bubbleVisible && bubble.classList.contains("show");
+      const active = (state !== "idle" && state !== "sleep") || talking || (now - lastCursorMoveTime < 1500) || rig.particles.length > 0;
+      const minFrameMs = active ? 15 : 33;
+
+      if (animMode === "rig" && rig.loaded) {
+        const look = computeLook();
+        const idleMs = now - lastInteractionTime;
+        const drowsy = state === "idle" && idleMs > SLEEP_AFTER_MS - 10000;
+        rig.update(dt, {
+          state,
+          facing,
+          vx: state === "walk" ? facing * WALK_SPEED : smoothVx,
+          vy: smoothVy,
+          talking,
+          lookX: look.x,
+          lookY: look.y,
+          drowsy,
+        });
+      }
+
+      if (now - lastRenderTime >= minFrameMs) {
+        lastRenderTime = now;
+        drawCurrentFrame(now);
+      }
       positionBubble();
     }
 
@@ -514,8 +600,13 @@
   }
 
   async function init() {
-    const saved = await window.petAPI.getCharacter();
-    await loadAllSprites();
+    const [saved, savedMode] = await Promise.all([
+      window.petAPI.getCharacter(),
+      window.petAPI.getAnimMode(),
+    ]);
+    animMode = savedMode === "classic" ? "classic" : "rig";
+    await Promise.all([loadAllSprites(), rig.loadAll()]);
+    console.log("RIG_LOADED:ziye+baijing,mode=" + animMode);
     loaded = true;
     applyCharacter(saved);
     const info = await window.petAPI.getBoundsAndWorkArea();

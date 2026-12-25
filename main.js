@@ -39,6 +39,7 @@ const CHARACTERS = [
 const WATER_CHOICES = [30, 45, 60, 90, 120];
 const DEFAULTS = {
   character: "ziye",
+  animMode: "rig", // "rig" (高级分层动画) | "classic" (经典帧动画)
   hourlyChime: true,
   waterReminder: true,
   waterIntervalMin: 60,
@@ -73,6 +74,7 @@ function loadSettings() {
     const data = JSON.parse(fs.readFileSync(settingsPath(), "utf8"));
     if (data && typeof data === "object") {
       if (CHARACTERS.some((c) => c.id === data.character)) settings.character = data.character;
+      if (data.animMode === "rig" || data.animMode === "classic") settings.animMode = data.animMode;
       for (const k of ["hourlyChime", "waterReminder", "studyReminder", "randomTalk", "quietHours"]) {
         if (typeof data[k] === "boolean") settings[k] = data[k];
       }
@@ -95,6 +97,15 @@ function saveSettings() {
 
 function sendToPet(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
+function setAnimMode(mode) {
+  if (mode !== "rig" && mode !== "classic") return;
+  settings.animMode = mode;
+  saveSettings();
+  sendToPet("pet:set-anim-mode", settings.animMode);
+  refreshTrayMenu();
+  console.log("SETTING:animMode=" + mode);
 }
 
 function setCharacter(id) {
@@ -345,6 +356,23 @@ function buildContextMenu() {
       })),
     },
     {
+      label: "动画模式",
+      submenu: [
+        {
+          label: "高级动画（分层）",
+          type: "radio",
+          checked: settings.animMode === "rig",
+          click: () => setAnimMode("rig"),
+        },
+        {
+          label: "经典帧动画",
+          type: "radio",
+          checked: settings.animMode === "classic",
+          click: () => setAnimMode("classic"),
+        },
+      ],
+    },
+    {
       label: "提醒设置",
       submenu: [
         {
@@ -479,6 +507,23 @@ function createWindow() {
 
 // IPC handlers
 ipcMain.handle("pet:get-character", () => settings.character);
+ipcMain.handle("pet:get-anim-mode", () => settings.animMode);
+
+let lastCursorX = -99999;
+let lastCursorY = -99999;
+let cursorTimer = null;
+function startCursorTracker() {
+  if (cursorTimer) clearInterval(cursorTimer);
+  cursorTimer = setInterval(() => {
+    if (!win || win.isDestroyed() || isSleeping) return;
+    const c = screen.getCursorScreenPoint();
+    if (c.x === lastCursorX && c.y === lastCursorY) return;
+    lastCursorX = c.x;
+    lastCursorY = c.y;
+    const b = win.getBounds();
+    sendToPet("pet:cursor", { x: c.x, y: c.y, winX: b.x, winY: b.y });
+  }, 40);
+}
 
 ipcMain.handle("pet:get-bounds-and-workarea", () => {
   if (!win || win.isDestroyed()) return null;
@@ -562,6 +607,7 @@ app.whenReady().then(() => {
   loadSettings();
   createWindow();
   startScheduler();
+  startCursorTracker();
   // Smoke-test exit hook when PET_SMOKE_TEST=1
   if (process.env.PET_SMOKE_TEST === "1") {
     setTimeout(() => {

@@ -2,6 +2,9 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("petAPI", {
   getCharacter: () => ipcRenderer.invoke("pet:get-character"),
+  getAnimMode: () => ipcRenderer.invoke("pet:get-anim-mode"),
+  onSetAnimMode: (cb) => ipcRenderer.on("pet:set-anim-mode", (_e, m) => cb(m)),
+  onCursor: (cb) => ipcRenderer.on("pet:cursor", (_e, info) => cb(info)),
   onSetCharacter: (cb) => ipcRenderer.on("pet:set-character", (_e, id) => cb(id)),
   getBoundsAndWorkArea: () => ipcRenderer.invoke("pet:get-bounds-and-workarea"),
   move: (x, y) => ipcRenderer.send("pet:move", x, y),
